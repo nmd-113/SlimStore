@@ -1,16 +1,15 @@
 // Assets are matched using the canonical community WinGet package ID.
 // See docs/ARTWORK.md for source and attribution.
-export struct PackageScreenshot { preview: image, label: string, credit: string }
-
 export global Artwork {
     in property <bool> online-enabled: false;
     in property <bool> metadata-enabled: false;
     in property <bool> local-enabled: false;
     in property <[image]> online-icons;
     in property <[image]> local-icons;
+    in property <[int]> icon-contrast;
     in property <[string]> descriptions;
     callback request-icon(int);
     callback scoop-changed(bool);
     callback description-result(int, string, bool, bool);
-    callback icon-result(int, image, bool, bool, bool);
+    callback icon-result(int, image, int, bool, bool, bool);
 }

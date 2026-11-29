@@ -204,8 +204,22 @@ impl Queue {
         source_consent: bool,
         package_consent: bool,
     ) -> Result<(), String> {
-        if !package.manageable() || !["install", "upgrade", "uninstall"].contains(&verb) {
-            return Err("This package cannot be managed reliably by WinGet.".into());
+        let scoop_install = verb == "install"
+            && package.source == crate::scoop::SOURCE
+            && package.scoop.as_ref().is_some_and(|reviewed| {
+                package.id == reviewed.qualified()
+                    && package.version == reviewed.version
+                    && package.scoop_catalog.as_ref().is_some_and(|row| {
+                        row.bucket == reviewed.bucket && row.name == reviewed.name
+                    })
+                    && crate::scoop_catalog::raw_manifest_url(&reviewed.bucket, &reviewed.name)
+                        .as_deref()
+                        == Some(reviewed.manifest_url.as_str())
+            });
+        if (!package.manageable() && !scoop_install)
+            || !["install", "upgrade", "uninstall"].contains(&verb)
+        {
+            return Err("This package cannot be safely managed by SlimStore.".into());
         }
         if package
             .scoop

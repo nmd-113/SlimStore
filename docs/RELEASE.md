@@ -1,6 +1,6 @@
 # Publishing SlimStore on GitHub
 
-SlimStore uses a three-part Cargo version and Git tag, such as `1.0.1` and `v1.0.1`. The Windows file and product versions include a fourth component, such as `1.0.1.0`.
+SlimStore uses a three-part Cargo version and Git tag, such as `1.0.2` and `v1.0.2`. The Windows file and product versions include a fourth component, such as `1.0.2.0`.
 
 ## Build and review
 
@@ -17,7 +17,7 @@ The GitHub workflow also builds the same three assets on a version tag or a manu
 | Asset | Use |
 | --- | --- |
 | `dist/SlimStore.exe` | Portable Windows x64 app |
-| `release/SlimStore-1.0.1-source.zip` | Matching SlimStore source, assets, build instructions, and license notices |
+| `release/SlimStore-1.0.2-source.zip` | Matching SlimStore source, assets, build instructions, and license notices |
 | `release/SHA256SUMS.txt` | SHA-256 hashes for the EXE and source ZIP |
 
 ## Create the release

@@ -3,7 +3,7 @@ use crate::app::INSTALL_QUEUE_PAGE;
 use crate::{ActivityItem, Artwork, MainWindow, errors::describe_exit};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io::Write,
     rc::Rc,
     time::{Duration, Instant},
@@ -29,9 +29,15 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
     let weak = ui.as_weak();
     let phase = Rc::new(Cell::new(0));
     let ticks = Rc::new(Cell::new(0));
+    let curated_before_search = Rc::new(RefCell::new(Vec::<String>::new()));
     let overview_started = Cell::new(None::<Instant>);
     let overview_published = Cell::new(false);
-    let interval = if mode == "search-overview" { 100 } else { 500 };
+    let batch_started = Cell::new(None::<Instant>);
+    let interval = if matches!(mode.as_str(), "search-overview" | "batch-review") {
+        100
+    } else {
+        500
+    };
     report(&format!("START {mode}"));
     timer.start(
         slint::TimerMode::Repeated,
@@ -41,6 +47,7 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                 return;
             };
             ticks.set(ticks.get() + 1);
+            let curated_before_search = curated_before_search.clone();
             let result = (|| -> Result<bool, String> {
                 if ticks.get() * interval > 90_000 {
                     return Err(format!(
@@ -50,11 +57,69 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                     ));
                 }
                 if mode.starts_with("preview-") {
+                    if mode == "preview-activity" && phase.get() != 0 && ui.get_page() == 5
+                        && ui.get_activity().row_count() == 0
+                    {
+                        if ui.get_busy() || ticks.get() < 4 {
+                            return Ok(false);
+                        }
+                        let log = (1..=45)
+                            .map(|line| format!("Installer diagnostic line {line}.\n"))
+                            .collect::<String>();
+                        ui.set_activity(ModelRc::new(VecModel::from(
+                            [
+                                ("Dolphin", "Failed", 0x80190194),
+                                ("CPUID CPU-Z", "Completed", 0),
+                                ("Bandizip", "Files in use", 0x8a150101),
+                            ]
+                            .map(|(name, status, code)| ActivityItem {
+                                title: format!("{name} · install").into(),
+                                status: status.into(),
+                                summary: if status == "Files in use" { "Close the app before reviewing this operation again." } else { describe_exit(code) }.into(),
+                                detail: format!("{} (0x{code:08X})\n\n{log}", describe_exit(code)).into(),
+                                reviewable: status == "Files in use",
+                                ..Default::default()
+                            })
+                            .to_vec(),
+                        )));
+                        if phase.replace(-1) == 1 {
+                            report("PASS PREVIEW READY");
+                        }
+                        return Ok(false);
+                    }
+                    if matches!(mode.as_str(), "preview-search" | "preview-scoop") && phase.get() > 0 {
+                        if ui.get_busy() || (phase.get() == 1 && ui.get_page() != 8) {
+                            return Ok(false);
+                        }
+                        if mode == "preview-scoop" && phase.get() == 1 {
+                            let id = "extras/eartrumpet";
+                            if !ui.get_apps().iter().any(|app| app.id == id) {
+                                return Err("EarTrumpet did not appear in Scoop search".into());
+                            }
+                            ui.invoke_open_app(id.into());
+                            phase.set(2);
+                            return Ok(false);
+                        }
+                        phase.set(-1);
+                        report("PASS PREVIEW READY");
+                        return Ok(false);
+                    }
                     if phase.get() == 0 {
                         match mode.as_str() {
                             "preview-home" => {}
                             "preview-discover" => ui.invoke_navigate(1),
-                            "preview-categories" => ui.invoke_navigate(2),
+                            "preview-categories" | "preview-compression" => {
+                                let category = if mode == "preview-compression" { "Compression" } else { "Browsers" };
+                                let index = crate::metadata::CATEGORIES.iter()
+                                    .position(|&name| name == category)
+                                    .ok_or("Resize preview category is missing")? as i32;
+                                ui.invoke_navigate(1);
+                                ui.set_category_index(index);
+                                ui.invoke_filter(index, 0);
+                                if mode == "preview-compression" && !(5..=8).contains(&ui.get_result_count()) {
+                                    return Err("Resize preview requires five to eight apps".into());
+                                }
+                            }
                             "preview-installed" => ui.invoke_navigate(3),
                             "preview-updates" => ui.invoke_navigate(4),
                             "preview-activity" => {
@@ -62,25 +127,18 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                                     return Ok(false);
                                 }
                                 ui.invoke_navigate(5);
-                                ui.set_activity(ModelRc::new(VecModel::from(
-                                    [
-                                        ("Dolphin", "Failed", 0x80190194),
-                                        ("CPUID CPU-Z", "Completed", 0),
-                                        ("Bandizip", "Failed", 0x8a150011),
-                                    ]
-                                    .map(|(name, status, code)| ActivityItem {
-                                        title: format!("{name} · install").into(),
-                                        status: status.into(),
-                                        summary: describe_exit(code).into(),
-                                        detail: format!("{} (0x{code:08X})", describe_exit(code)).into(),
-                                        ..Default::default()
-                                    })
-                                    .to_vec(),
-                                )));
+                                phase.set(1);
+                                return Ok(false);
                             }
                             "preview-settings" => ui.invoke_navigate(6),
+                            "preview-search" | "preview-scoop" => {
+                                let query = if mode == "preview-search" { "game" } else { "extras/eartrumpet" };
+                                ui.set_query(query.into());
+                                ui.invoke_search(query.into());
+                                phase.set(1);
+                                return Ok(false);
+                            }
                             "preview-details" => ui.invoke_open_app("Mozilla.Firefox".into()),
-                            "preview-gallery" => ui.invoke_open_app("Microsoft.PowerToys".into()),
                             "preview-handbrake" => {
                                 ui.invoke_navigate(1);
                                 ui.invoke_open_app("HandBrake.HandBrake".into());
@@ -139,7 +197,7 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                             }
                         }
                         2 => {
-                            if ui.get_result_count() != 2 || ui.get_rows().row_count() != 2 {
+                            if ui.get_result_count() != 2 {
                                 return Err("Install Queue did not show both selected packages".into());
                             }
                             ui.invoke_action(action.into());
@@ -164,6 +222,39 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                     phase.set(phase.get() + 1);
                     return Ok(false);
                 }
+                if mode == "batch-review" {
+                    if ui.get_busy() { return Ok(false); }
+                    if let Some(started) = batch_started.get() {
+                        if !ui.get_confirm_visible() || ui.get_operation_count() != 0
+                            || !ui.get_confirm_agreement_required() || ui.get_package_consent()
+                        {
+                            return Err(format!("Batch review did not open safely: {}", ui.get_status()));
+                        }
+                        if ui.get_confirm_text().contains("Skipped ") {
+                            return Err(format!("Batch review skipped apps: {}", ui.get_confirm_text()));
+                        }
+                        ui.invoke_confirmed(false);
+                        if ui.get_install_count() != 6 || ui.get_operation_count() != 0 {
+                            return Err("Canceling batch review changed the selection or queued work".into());
+                        }
+                        report(&format!("PASS six live package reviews in {} ms, canceled without changes", started.elapsed().as_millis()));
+                        return Ok(true);
+                    }
+                    let apps = ui.get_apps();
+                    for app in apps.iter()
+                        .filter(|app| app.actionable && app.source == "winget")
+                        .take(6)
+                    {
+                        ui.invoke_select_app(app.id, true);
+                    }
+                    if ui.get_install_count() != 6 {
+                        return Err("Could not select six uninstalled packages for review".into());
+                    }
+                    ui.invoke_navigate(INSTALL_QUEUE_PAGE);
+                    batch_started.set(Some(Instant::now()));
+                    ui.invoke_action("install-selected".into());
+                    return Ok(false);
+                }
                 if mode == "install-queue" {
                     if ui.get_busy() {
                         return Ok(false);
@@ -180,7 +271,7 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                                 return Err("The catalog bypassed the Install Queue".into());
                             }
                             ui.invoke_navigate(INSTALL_QUEUE_PAGE);
-                            if ui.get_install_count() != 2 || ui.get_rows().row_count() != 2
+                            if ui.get_install_count() != 2 || ui.get_apps().row_count() != 2
                                 || ui.get_columns() != 1 || ui.get_list_mode()
                             {
                                 return Err("Install Queue failed to show both apps in one list".into());
@@ -194,14 +285,14 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                             ui.invoke_back();
                             ui.invoke_select_app(removed.into(), false);
                             if ui.get_page() != INSTALL_QUEUE_PAGE || ui.get_install_count() != 1
-                                || ui.get_rows().row_count() != 1
-                                || ui.get_rows().row_data(0).is_none_or(|row| row.first.id != kept)
+                                || ui.get_apps().row_count() != 1
+                                || ui.get_apps().row_data(0).is_none_or(|app| app.id != kept)
                             {
                                 return Err("Removing one app changed the wrong selection".into());
                             }
                             ui.invoke_back();
                             if ui.get_page() != 0 || ui.get_list_mode()
-                                || ui.get_rows().row_data(0).is_none_or(|row| row.first.id != removed || row.first.selected)
+                                || ui.get_apps().row_data(0).is_none_or(|app| app.id != removed || app.selected)
                             {
                                 return Err("The removal or Grid preference did not carry back to Home".into());
                             }
@@ -258,8 +349,8 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                             ui.window().set_size(slint::LogicalSize::new(1600., 900.));
                         }
                         4 => {
-                            if ui.get_columns() != 3 {
-                                return Err("1600x900 layout failed".into());
+                            if ui.get_columns() != 4 {
+                                return Err("1600x900 layout did not expand to four columns".into());
                             }
                             ui.invoke_maximize_window();
                         }
@@ -278,7 +369,7 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                                 );
                             }
                             report(
-                                "PASS 820x600, 1024x768, 1280x800, 1600x900, maximize, and restore",
+                                "PASS 820x600, 1024x768, 1280x800, four-column 1600x900, maximize, and restore",
                             );
                             return Ok(true);
                         }
@@ -306,51 +397,6 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                     report("PASS responsive 820x600 and list layout at requested display scale");
                     return Ok(true);
                 }
-                if mode == "search-screenshots" {
-                    let packages = [("amir1376.ABDownloadManager", "winget"), ("extras/altsnap", "scoop")];
-                    let Some(&(id, source)) = packages.get((phase.get() / 4) as usize) else {
-                        return Ok(true);
-                    };
-                    if ui.get_busy() { return Ok(false); }
-                    match phase.get() % 4 {
-                        0 => {
-                            ui.set_query(id.into());
-                            ui.invoke_search(id.into());
-                        }
-                        1 => {
-                            if ui.get_page() != 8 || !ui.get_rows().iter().any(|r| {
-                                [r.first, r.second, r.third].iter().any(|p| p.id == id && p.source == source)
-                            }) { return Ok(false); }
-                            ui.invoke_open_app(id.into());
-                        }
-                        2 => {
-                            if ui.get_page() != 7 || ui.get_detail().id != id
-                                || !ui.get_screenshots_available() || ui.get_gallery().row_count() != 0
-                            {
-                                return Err(format!("{id} did not offer an empty on-demand gallery in Details"));
-                            }
-                            ui.invoke_action("load-screenshots".into());
-                        }
-                        _ => {
-                            let gallery = ui.get_gallery();
-                            if !(1..=2).contains(&gallery.row_count()) || gallery.iter().any(|shot| {
-                                shot.preview.size().width == 0 || shot.credit.is_empty()
-                            }) {
-                                return Err(format!("{id} did not load verified project screenshots"));
-                            }
-                            ui.set_preview_index(1);
-                            if !ui.get_modal_open() { return Err("Screenshot preview did not activate the modal overlay".into()); }
-                            ui.set_preview_index(0);
-                            ui.invoke_back();
-                            if ui.get_page() != 8 || ui.get_gallery().row_count() != 0 {
-                                return Err("Leaving Details did not clear the online gallery".into());
-                            }
-                            report(&format!("PASS {source} search for {id}, on-demand screenshots, preview, and cleanup on Back"));
-                        }
-                    }
-                    phase.set(phase.get() + 1);
-                    return Ok(false);
-                }
                 if mode == "game-artwork" {
                     match phase.get() {
                         0 if ui.get_busy() => return Ok(false),
@@ -369,9 +415,7 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                         _ => {
                             let artwork = ui.global::<Artwork>();
                             let icons = artwork.get_online_icons();
-                            let cards: Vec<_> = ui.get_rows().iter().take(4)
-                                .flat_map(|row| [row.first, row.second, row.third])
-                                .collect();
+                            let cards: Vec<_> = ui.get_apps().iter().take(4 * ui.get_columns() as usize).collect();
                             let slot_for = |id| cards.iter().find(|pkg| pkg.id == id && pkg.icon_slot > 0)
                                 .map(|pkg| pkg.icon_slot as usize);
                             let has_icon = |id| slot_for(id).and_then(|slot| icons.row_data(slot))
@@ -519,12 +563,9 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                     if ui.get_busy() || ui.get_page() != 8 || !ui.get_subtitle().contains("WinGet results") {
                         return Ok(false);
                     }
-                    let rows = ui.get_rows();
-                    let slot = rows.iter().find_map(|row| {
-                        [row.first, row.second, row.third].into_iter()
-                            .find(|pkg| pkg.id == id && pkg.source == "winget")
-                            .map(|pkg| pkg.icon_slot)
-                    });
+                    let slot = ui.get_apps().iter()
+                        .find(|pkg| pkg.id == id && pkg.source == "winget")
+                        .map(|pkg| pkg.icon_slot);
                     let Some(slot) = slot else { return Ok(false); };
                     if slot <= 0 {
                         return Err(format!("{id} did not receive a dynamic icon slot"));
@@ -556,19 +597,14 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                         }
                         1 if ui.get_busy() || ui.get_page() != 8 => return Ok(false),
                         1 if mode == "scoop-no-winget" && ui.get_scoop_search_available() => {
-                            if !ui.get_subtitle().contains("unavailable") {
-                                return Err("Search did not identify unavailable WinGet".into());
-                            }
-                            ui.invoke_action("search-scoop".into());
-                            phase.set(2);
+                            return Err("Scoop search required a manual action when WinGet was unavailable".into());
                         }
-                        1 | 2 => {
+                        1 => {
                             if ui.get_busy() { return Ok(false); }
                             if !ui.get_subtitle().contains("Scoop matches") {
                                 return Err(format!("Scoop search did not finish: {}", ui.get_subtitle()));
                             }
-                            let row = ui.get_rows().row_data(0).ok_or("No Scoop rows")?;
-                            let pkg = [&row.first, &row.second, &row.third].into_iter()
+                            let pkg = ui.get_apps().iter()
                                 .find(|p| p.id == "extras/eartrumpet")
                                 .ok_or("Exact Scoop package missing")?;
                             if pkg.source != "scoop" || !pkg.publisher.contains("extras") {
@@ -588,15 +624,20 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                                 return Err("Scoop result did not open Details".into());
                             }
                             report("PASS Scoop details and setup or review path");
+                            ui.invoke_navigate(6);
+                            if ui.get_page() != 6 {
+                                return Err("Scoop setup did not open Settings".into());
+                            }
                             ui.invoke_action("detect-scoop".into());
                             phase.set(4);
                         }
                         4 => {
                             if ui.get_busy() { return Ok(false); }
+                            ui.invoke_back();
                             if ui.get_page() != 7 || ui.get_detail().id != "extras/eartrumpet" {
-                                return Err("Checking for Scoop lost the selected package".into());
+                                return Err("Returning from Scoop settings lost the selected package".into());
                             }
-                            report("PASS rechecks Scoop without leaving Details");
+                            report("PASS Scoop detection in Settings and Back to Details");
                             return Ok(true);
                         }
                         _ => return Err("Unexpected Scoop search smoke phase".into()),
@@ -605,7 +646,16 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                 }
                 match phase.get() {
                     0 => {
-                        if ui.get_result_count() != 36 || ui.get_rows().row_count() == 0 {
+                        if mode == "missing" {
+                            if ui.get_page() != 0
+                                || ui.get_winget_available()
+                                || !ui.get_winget_missing_notice_visible()
+                            {
+                                return Err("The missing-WinGet notice was not visible immediately on Home".into());
+                            }
+                            report("PASS immediate missing-WinGet notice on Home");
+                        }
+                        if ui.get_result_count() != 36 {
                             return Err("Home did not show all 36 curated picks".into());
                         }
                         if mode == "live" {
@@ -629,17 +679,49 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                             return Err("Discover navigation failed".into());
                         }
                         report("PASS Discover navigation");
-                        ui.invoke_navigate(2);
                         ui.set_category_index(1);
                         ui.invoke_filter(1, 0);
                     }
                     2 => {
-                        if ui.get_result_count() < 5 {
-                            return Err("Curated browser filtering failed".into());
+                        if ui.get_page() != 1 || ui.get_result_count() < 5 || !ui.get_discover_can_search() {
+                            return Err(format!(
+                                "Curated browser filtering in Discover failed: page {}, {} results, searchable {}",
+                                ui.get_page(), ui.get_result_count(), ui.get_discover_can_search()
+                            ));
                         }
-                        report("PASS Categories and filtering");
-                        ui.set_theme_index(2);
-                        ui.invoke_settings_changed();
+                        if mode != "live" {
+                            report("PASS Discover category filtering");
+                            ui.set_theme_index(2);
+                            ui.invoke_settings_changed();
+                        } else if !ui.get_discover_live() {
+                            *curated_before_search.borrow_mut() = ui.get_apps().iter()
+                                .map(|app| app.id.to_string()).collect();
+                            ui.invoke_search_category();
+                            return Ok(false);
+                        } else if ui.get_busy() {
+                            return Ok(false);
+                        } else {
+                            let apps = ui.get_apps();
+                            let ids: Vec<String> = apps.iter().map(|app| app.id.to_string()).collect();
+                            let original = curated_before_search.borrow();
+                            if original.iter().any(|id| !ids.contains(id)) {
+                                return Err("Show more apps hid a curated browser result".into());
+                            }
+                            let last_curated = ids.iter()
+                                .rposition(|id| crate::metadata::curated(id).is_some())
+                                .ok_or("Show more apps removed all curated browser results")?;
+                            if ids.iter().skip(last_curated + 1)
+                                .any(|id| crate::metadata::curated(id).is_some())
+                            {
+                                return Err("A curated app moved below additional WinGet results".into());
+                            }
+                            if ids.len() <= original.len() {
+                                return Err("Show more apps did not append new WinGet results".into());
+                            }
+                            report("PASS Show more apps preserves curated results and appends new WinGet results");
+                            ui.set_theme_index(2);
+                            ui.invoke_settings_changed();
+                        }
                     }
                     3 => {
                         if !ui.get_dark() {
@@ -697,7 +779,6 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                     9 => {
                         if !ui.get_list_mode()
                             || ui.get_columns() != 1
-                            || ui.get_rows().row_count() != ui.get_result_count() as usize
                         {
                             return Err(
                                 "List view did not retain a uniform package row for every result"
@@ -733,12 +814,18 @@ pub fn install(ui: &MainWindow) -> slint::Timer {
                             return Err(format!("Search returned no apps: {}", ui.get_status()));
                         }
                         if mode == "missing" {
-                            if !ui.get_backend_status().contains("unavailable")
-                                || !ui.get_subtitle().contains("embedded catalog")
+                            let subtitle = ui.get_subtitle();
+                            if !ui.get_backend_status().to_lowercase().contains("unavailable")
+                                || !subtitle.contains("WinGet search unavailable")
+                                || ui.get_scoop_search_available()
+                                || !(subtitle.contains("Scoop matches")
+                                    || subtitle.contains("Scoop catalog incomplete"))
                             {
-                                return Err("Embedded search fallback was not shown".into());
+                                return Err(format!(
+                                    "Automatic Scoop search did not complete after WinGet was unavailable: {subtitle}"
+                                ));
                             }
-                            report("PASS embedded search fallback with WinGet disabled");
+                            report("PASS automatic Scoop search after WinGet was unavailable");
                         } else {
                             report("PASS live debounced WinGet search");
                         }

@@ -1,5 +1,5 @@
 use crate::{
-    ActivityItem, AppItem, AppRow, Artwork, MainWindow, PackageScreenshot,
+    ActivityItem, AppItem, Artwork, MainWindow,
     errors::AppError,
     icons,
     metadata::{self, CATEGORIES},
@@ -7,20 +7,18 @@ use crate::{
     packages::Package,
     platform,
     scoop::{self, Scoop},
-    scoop_catalog, screenshots,
+    scoop_catalog,
     storage::{Settings, Storage},
     winget::{self, Request, Winget},
 };
-use slint::{
-    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
-};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -54,16 +52,23 @@ impl BatchAction {
     }
 }
 
+fn discover_query(category: &str) -> Option<Request> {
+    if category == CATEGORIES[0] {
+        Some(Request::Browse)
+    } else {
+        metadata::category_tag(category).map(|tag| Request::Tag(tag.into()))
+    }
+}
+
 #[derive(Clone)]
 enum ReadKind {
     Shutdown,
     Detect,
-    Search(String),
+    Search(String, bool),
     DetectScoop,
     Category(String),
     Inventory(bool),
     Details(Package),
-    Screenshots(Package),
     Batch(BatchAction, Vec<Package>),
     Sources,
 }
@@ -82,14 +87,14 @@ struct CatalogJob {
 enum Response {
     Detection(String, String),
     BackendError(String),
-    Packages(Vec<Package>, usize, Option<String>),
-    WinGetSearch(Result<winget::Table, AppError>),
+    CategorySearch(Result<winget::Table, AppError>),
+    WinGetSearch(Result<winget::Table, AppError>, bool),
     ScoopSearch(scoop_catalog::Search),
     ScoopDetection(bool),
     Inventory(Vec<Package>, usize, bool, Option<String>),
     DetailMetadata(Package, String),
     Details(Package, String, bool),
-    Screenshots(Vec<screenshots::Screenshot>),
+    BatchProgress(usize, usize),
     Batch(BatchAction, Vec<Package>, Vec<String>),
     Sources(String),
     Operations(bool),
@@ -105,6 +110,63 @@ fn post(ui: &slint::Weak<MainWindow>, generation: Option<u64>, event: Response) 
             }
         });
     });
+}
+
+fn review_batch(
+    selection: Vec<Package>,
+    review: impl Fn(&Package) -> Result<Package, AppError> + Sync,
+    obsolete: impl Fn() -> bool + Sync,
+    progress: impl Fn(usize, usize),
+) -> (Vec<Package>, Vec<String>) {
+    const WORKERS: usize = 3;
+    let total = selection.len();
+    let next = AtomicUsize::new(0);
+    let (sender, receiver) = mpsc::channel();
+    let results = std::thread::scope(|scope| {
+        for _ in 0..total.min(WORKERS) {
+            let sender = sender.clone();
+            let (selection, next, review, obsolete) = (&selection, &next, &review, &obsolete);
+            scope.spawn(move || {
+                while !obsolete() {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(package) = selection.get(index) else {
+                        break;
+                    };
+                    if sender.send((index, review(package))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        let mut results = Vec::with_capacity(total);
+        for result in receiver {
+            results.push(result);
+            let done = results.len();
+            if total > 1 && done < total && !obsolete() {
+                progress(done, total);
+            }
+        }
+        results.sort_unstable_by_key(|(index, _)| *index);
+        results
+    });
+    let mut eligible = Vec::new();
+    let mut skipped = Vec::new();
+    for (index, result) in results {
+        match result {
+            Ok(package) => eligible.push(package),
+            Err(reason) => skipped.push(format!(
+                "{}: {}",
+                selection[index].id,
+                reason
+                    .0
+                    .lines()
+                    .next()
+                    .unwrap_or("Could not verify package"),
+            )),
+        }
+    }
+    (eligible, skipped)
 }
 
 fn read_worker(
@@ -152,32 +214,24 @@ fn read_worker(
                             sources,
                         ))
                     }
-                    ReadKind::Search(query) => Ok(Response::WinGetSearch(
+                    ReadKind::Search(query, refresh_scoop) => Ok(Response::WinGetSearch(
                         winget
                             .read(&Request::Search(query), job.source_consent, obsolete)
                             .and_then(|output| winget::parse_table(&output, false)),
+                        refresh_scoop,
                     )),
                     ReadKind::DetectScoop => {
                         scoop = Scoop::detect();
                         Ok(Response::ScoopDetection(scoop.is_some()))
                     }
                     ReadKind::Category(category) => {
-                        let tag = metadata::category_tag(&category).ok_or_else(|| {
-                            AppError("Choose a category with a supported WinGet tag.".into())
-                        })?;
-                        let result = winget::parse_table(
-                            &winget.read(
-                                &Request::Tag(tag.into()),
-                                job.source_consent,
-                                obsolete,
-                            )?,
-                            false,
-                        )?;
-                        Ok(Response::Packages(
-                            result.packages,
-                            result.skipped,
-                            Some(category),
-                        ))
+                        let result = discover_query(&category)
+                            .ok_or_else(|| {
+                                AppError("Choose a category that can be searched in WinGet.".into())
+                            })
+                            .and_then(|request| winget.read(&request, job.source_consent, obsolete))
+                            .and_then(|output| winget::parse_table(&output, false));
+                        Ok(Response::CategorySearch(result))
                     }
                     ReadKind::Inventory(updates) => {
                         let result = winget
@@ -220,11 +274,12 @@ fn read_worker(
                                 Some("Installed through Scoop. Use Scoop for updates or removal.")
                             } else {
                                 scoop.as_ref().map_or(
-                                    Some("Set up Scoop to continue with installation."),
-                                    |scoop| scoop.review_block(row),
+                                    Some("Use Install Scoop in Settings to install this package."),
+                                    |scoop| scoop.review_block(row, || !obsolete()),
                                 )
                             };
-                            return Ok(Response::Details(package, block.unwrap_or("Review the exact Scoop manifest and download before installing.").into(), block.is_none()));
+                            let ready = package.installed.is_some() || block.is_none();
+                            return Ok(Response::Details(package, block.unwrap_or("Review the exact Scoop manifest and download before installing.").into(), ready));
                         }
                         if package.manageable() || package.source == scoop::SOURCE {
                             if let Some(installed) = scoop
@@ -293,65 +348,53 @@ fn read_worker(
                         }
                         Ok(Response::Details(package, details, verified_inventory))
                     }
-                    ReadKind::Screenshots(package) => {
-                        Ok(Response::Screenshots(screenshots::load(&package, || {
-                            !obsolete()
-                        })))
-                    }
                     ReadKind::Batch(action, selection) => {
-                        let mut eligible = Vec::new();
-                        let mut skipped = Vec::new();
-                        for package in selection {
-                            if obsolete() {
-                                break;
-                            }
-                            let review = || {
-                                if !matches!(
-                                    action,
-                                    BatchAction::Install | BatchAction::InstallScoop
-                                ) {
-                                    return winget.review_package(
+                        let win_review = match action {
+                            BatchAction::InstallScoop => None,
+                            BatchAction::Install if winget.executable.is_none() => None,
+                            _ => Some(winget.verify_source(obsolete)),
+                        };
+                        let review = |package: &Package| {
+                            let source = win_review
+                                .as_ref()
+                                .map(|result| result.as_ref().map_err(Clone::clone))
+                                .transpose()?;
+                            if matches!(action, BatchAction::Upgrade | BatchAction::Uninstall) {
+                                return source
+                                    .expect("WinGet source for upgrade or uninstall")
+                                    .review_package(
                                         action.verb(),
-                                        &package,
+                                        package,
                                         job.source_consent,
                                         obsolete,
                                     );
-                                }
-                                if let Some(scoop) = &scoop {
-                                    scoop.check_absent(&package.id)?;
-                                }
-                                if matches!(action, BatchAction::Install)
-                                    && winget.executable.is_some()
-                                    && let Some(reviewed) = winget.review_install(
-                                        &package,
-                                        job.source_consent,
-                                        obsolete,
-                                    )?
-                                {
-                                    return Ok(reviewed);
-                                }
-                                let scoop = scoop.as_ref().ok_or_else(|| AppError(
-                                    if winget.executable.is_some() {
-                                        "WinGet has no exact catalog match and Scoop is unavailable."
-                                    } else {
-                                        "WinGet and Scoop are unavailable."
-                                    }.into()
-                                ))?;
-                                scoop.review(&winget, &package, job.source_consent, obsolete)
-                            };
-                            match review() {
-                                Ok(reviewed) => eligible.push(reviewed),
-                                Err(reason) => skipped.push(format!(
-                                    "{}: {}",
-                                    package.id,
-                                    reason
-                                        .0
-                                        .lines()
-                                        .next()
-                                        .unwrap_or("Could not verify package"),
-                                )),
                             }
-                        }
+                            if let Some(scoop) = &scoop {
+                                scoop.check_absent(&package.id)?;
+                            }
+                            if let Some(source) = source
+                                && let Some(reviewed) =
+                                    source.review_install(package, job.source_consent, obsolete)?
+                            {
+                                return Ok(reviewed);
+                            }
+                            let scoop = scoop.as_ref().ok_or_else(|| AppError(
+                                match action {
+                                    BatchAction::InstallScoop => "Use Install Scoop in Settings to continue.",
+                                    _ if winget.executable.is_some() => "WinGet has no exact catalog match and Scoop is not installed.",
+                                    _ => "Use Repair WinGet or Install Scoop in Settings.",
+                                }.into()
+                            ))?;
+                            scoop.review(&winget, package, job.source_consent, obsolete)
+                        };
+                        let (eligible, skipped) =
+                            review_batch(selection, review, obsolete, |done, total| {
+                                post(
+                                    &ui,
+                                    Some(job.generation),
+                                    Response::BatchProgress(done, total),
+                                );
+                            });
                         Ok(Response::Batch(action, eligible, skipped))
                     }
                     ReadKind::Sources => {
@@ -409,7 +452,23 @@ fn catalog_worker(
 }
 
 fn install_page(page: i32) -> bool {
-    matches!(page, 0..=2 | 8)
+    matches!(page, 0 | 1 | 8)
+}
+
+fn should_auto_search_scoop(result: Result<&winget::Table, &AppError>) -> bool {
+    result.is_err()
+        || result
+            .is_ok_and(|table| table.packages.is_empty() && table.skipped == 0 && !table.ambiguous)
+}
+
+fn local_search_matches(query: &str) -> Vec<Package> {
+    let needle = query.to_lowercase();
+    metadata::initial_packages(false)
+        .into_iter()
+        .filter(|p| {
+            p.id.to_lowercase().contains(&needle) || p.name.to_lowercase().contains(&needle)
+        })
+        .collect()
 }
 
 pub(crate) const INSTALL_QUEUE_PAGE: i32 = 9;
@@ -428,6 +487,15 @@ struct View {
     subtitle: String,
     scoop_searched: bool,
     winget_search_note: String,
+}
+
+impl View {
+    fn show_curated_discover(&mut self) {
+        self.tag_category = None;
+        self.packages = metadata::initial_packages(false);
+        self.heading = "Discover apps".into();
+        self.subtitle = "Browse curated apps by collection or category.".into();
+    }
 }
 enum Pending {
     Changes(Vec<(Package, &'static str)>),
@@ -453,7 +521,6 @@ struct State {
     settings: Settings,
     icons: icons::Loader,
     search_timer: slint::Timer,
-    resize_timer: slint::Timer,
     backend: String,
     detected: bool,
 }
@@ -464,7 +531,6 @@ impl State {
         ui.set_busy(true);
         let message = match &kind {
             ReadKind::Details(p) if p.source == scoop::SOURCE => "Loading Scoop package details…",
-            ReadKind::Screenshots(_) => "Loading screenshots…",
             ReadKind::Batch(BatchAction::InstallScoop, _) => "Checking the Scoop package…",
             ReadKind::DetectScoop => "Checking for Scoop…",
             _ => "Working with the system WinGet…",
@@ -646,12 +712,6 @@ fn render(ui: &MainWindow, state: &State) {
     let v = &state.view;
     let page_changed = ui.get_page() != v.page;
     state.icons.begin_view(v.page, &v.heading);
-    if v.page != 7 {
-        clear_gallery(ui);
-    }
-    ui.set_screenshots_available(
-        v.page == 7 && v.details.as_ref().is_some_and(screenshots::available),
-    );
     ui.set_page(v.page);
     ui.set_install_count(state.install_selection.len() as i32);
     ui.set_uninstall_count(state.uninstall_selection.len() as i32);
@@ -677,8 +737,7 @@ fn render(ui: &MainWindow, state: &State) {
     render_activity(ui, state);
     if !install_page(v.page) && !matches!(v.page, 3 | 4 | INSTALL_QUEUE_PAGE) {
         if page_changed {
-            ui.set_rows(ModelRc::default());
-            ui.set_result_count(0);
+            ui.set_apps(ModelRc::default());
         }
         return;
     }
@@ -686,42 +745,51 @@ fn render(ui: &MainWindow, state: &State) {
         .get(v.category as usize)
         .copied()
         .unwrap_or(CATEGORIES[0]);
+    let discover_live = v.page == 1 && v.tag_category.is_some();
+    ui.set_discover_live(discover_live);
+    ui.set_discover_can_search(v.page == 1 && discover_query(category).is_some());
     let mut packages: Vec<_> = if v.page == INSTALL_QUEUE_PAGE {
         state.install_selection.values().collect()
     } else {
         v.packages
             .iter()
             .filter(|p| {
-                (v.category == 0
-                    || metadata::category(&p.id) == category
-                    || v.tag_category.as_deref() == Some(category))
-                    && metadata::in_collection(&p.id, v.collection.max(0) as usize)
+                if discover_live && metadata::curated(&p.id).is_none() {
+                    true
+                } else {
+                    (v.category == 0 || metadata::category(&p.id) == category)
+                        && metadata::in_collection(&p.id, v.collection.max(0) as usize)
+                }
             })
             .collect()
     };
     if v.sort != 0 {
-        packages.sort_by_cached_key(|p| p.name.to_lowercase());
-        if v.sort == 2 {
-            packages.reverse();
+        if discover_live {
+            let (mut curated, mut more): (Vec<_>, Vec<_>) = packages
+                .into_iter()
+                .partition(|p| metadata::curated(&p.id).is_some());
+            let sort_packages = |packages: &mut Vec<&Package>| {
+                packages.sort_by_cached_key(|p| p.name.to_lowercase());
+                if v.sort == 2 {
+                    packages.reverse();
+                }
+            };
+            sort_packages(&mut curated);
+            sort_packages(&mut more);
+            curated.extend(more);
+            packages = curated;
+        } else {
+            packages.sort_by_cached_key(|p| p.name.to_lowercase());
+            if v.sort == 2 {
+                packages.reverse();
+            }
         }
     }
-    let columns = ui.get_columns().max(1) as usize;
-    let rows: Vec<AppRow> = packages
-        .chunks(columns)
-        .map(|chunk| AppRow {
-            first: item(chunk[0], state, state.inventory_known),
-            second: chunk
-                .get(1)
-                .map(|p| item(p, state, state.inventory_known))
-                .unwrap_or_default(),
-            third: chunk
-                .get(2)
-                .map(|p| item(p, state, state.inventory_known))
-                .unwrap_or_default(),
-        })
+    let apps: Vec<_> = packages
+        .into_iter()
+        .map(|package| item(package, state, state.inventory_known))
         .collect();
-    ui.set_rows(ModelRc::new(VecModel::from(rows)));
-    ui.set_result_count(packages.len() as i32);
+    ui.set_apps(ModelRc::new(VecModel::from(apps)));
 }
 
 fn render_activity(ui: &MainWindow, state: &State) {
@@ -864,8 +932,10 @@ fn show_detail(ui: &MainWindow, state: &mut State, package: Package, text: Strin
         }
         .into(),
     );
-    let scoop_result = package.scoop_catalog.is_some();
-    ui.set_detail_actionable(ready && (package.manageable() || scoop_result));
+    let scoop_result = package.source == scoop::SOURCE;
+    ui.set_detail_actionable(
+        ready && (package.manageable() || (scoop_result && package.installed.is_none())),
+    );
     ui.set_detail_scoop_result(scoop_result);
     ui.set_detail_scoop_manifest(
         package
@@ -919,10 +989,20 @@ fn receive(ui: &MainWindow, state: &Rc<RefCell<State>>, generation: Option<u64>,
     if !current && !diagnostic {
         return;
     }
-    if generation.is_some() && current && !matches!(&event, Response::DetailMetadata(..)) {
+    if generation.is_some()
+        && current
+        && !matches!(
+            &event,
+            Response::DetailMetadata(..) | Response::BatchProgress(..)
+        )
+    {
         ui.set_busy(false);
     }
     match event {
+        Response::BatchProgress(done, total) => {
+            ui.set_status(format!("Checking selected apps… {done} of {total} checked").into());
+            return;
+        }
         Response::DetailMetadata(package, text) => {
             if s.view.page == 7
                 && s.view
@@ -964,10 +1044,10 @@ fn receive(ui: &MainWindow, state: &Rc<RefCell<State>>, generation: Option<u64>,
             ui.set_sources(sources.into());
             ui.set_status("Configured sources refreshed".into());
         }
-        Response::WinGetSearch(result) => {
+        Response::WinGetSearch(result, refresh_scoop) => {
             let search_scoop = match result {
                 Ok(table) => {
-                    let empty = table.packages.is_empty() && table.skipped == 0 && !table.ambiguous;
+                    let empty = should_auto_search_scoop(Ok(&table));
                     let count = table.packages.len();
                     s.view.packages = table.packages;
                     s.view.winget_search_note = if empty {
@@ -983,10 +1063,11 @@ fn receive(ui: &MainWindow, state: &Rc<RefCell<State>>, generation: Option<u64>,
                     empty
                 }
                 Err(error) => {
+                    s.view.packages = local_search_matches(&s.view.query);
                     s.view.winget_search_note = if s.view.packages.is_empty() {
                         "WinGet search unavailable".into()
                     } else {
-                        "WinGet search unavailable · showing embedded catalog matches".into()
+                        "WinGet search unavailable · showing local matches".into()
                     };
                     ui.set_status(
                         error
@@ -996,12 +1077,12 @@ fn receive(ui: &MainWindow, state: &Rc<RefCell<State>>, generation: Option<u64>,
                             .unwrap_or("WinGet search unavailable")
                             .into(),
                     );
-                    false
+                    should_auto_search_scoop(Err(&error))
                 }
             };
             s.view.subtitle = s.view.winget_search_note.clone();
             if search_scoop || s.view.scoop_searched {
-                s.search_scoop(ui, false);
+                s.search_scoop(ui, refresh_scoop);
             } else if !s
                 .view
                 .winget_search_note
@@ -1033,7 +1114,7 @@ fn receive(ui: &MainWindow, state: &Rc<RefCell<State>>, generation: Option<u64>,
         }
         Response::ScoopDetection(available) => {
             s.scoop_available = available;
-            s.cache.retain(|(_, (p, _))| p.scoop_catalog.is_none());
+            s.cache.retain(|(_, (p, _))| p.source != scoop::SOURCE);
             set_scoop_status(ui, available);
             let artwork = ui.global::<Artwork>();
             artwork.invoke_scoop_changed(available);
@@ -1053,25 +1134,49 @@ fn receive(ui: &MainWindow, state: &Rc<RefCell<State>>, generation: Option<u64>,
                 s.job(ui, ReadKind::Details(p));
             }
         }
-        Response::Packages(packages, skipped, category) => {
-            s.view.packages = packages;
-            if s.view.page == 8 {
-                s.view.subtitle = "Live results from the WinGet community source".into();
+        Response::CategorySearch(result) => match result {
+            Ok(table) => {
+                let note = if table.skipped > 0 {
+                    format!(
+                        "{} WinGet results · {} unsupported rows hidden",
+                        table.packages.len(),
+                        table.skipped
+                    )
+                } else {
+                    format!("{} WinGet results", table.packages.len())
+                };
+                s.view.packages = metadata::initial_packages(false);
+                let mut known: HashSet<String> = s
+                    .view
+                    .packages
+                    .iter()
+                    .map(|package| package.id.to_lowercase())
+                    .collect();
+                let mut added = 0usize;
+                s.view
+                    .packages
+                    .extend(table.packages.into_iter().filter(|package| {
+                        let is_new = known.insert(package.id.to_lowercase());
+                        added += usize::from(is_new);
+                        is_new
+                    }));
+                s.view.subtitle = format!("{added} more WinGet apps added below the curated picks");
+                ui.set_status(note.into());
             }
-            s.view.tag_category = category;
-            ui.set_status(
-                format!(
-                    "{} apps returned by WinGet{}",
-                    s.view.packages.len(),
-                    if skipped > 0 {
-                        format!(" · {skipped} unsupported rows hidden")
-                    } else {
-                        String::new()
-                    }
-                )
-                .into(),
-            );
-        }
+            Err(error) => {
+                s.view.show_curated_discover();
+                s.view.subtitle =
+                    "WinGet search failed. Your curated apps are still available.".into();
+                ui.set_status(
+                    error
+                        .0
+                        .lines()
+                        .next()
+                        .unwrap_or("WinGet category search failed")
+                        .into(),
+                );
+            }
+        },
         Response::Inventory(packages, skipped, updates, warning) => {
             if !updates {
                 s.installed = packages.iter().map(|p| (p.key(), p.clone())).collect();
@@ -1138,38 +1243,6 @@ fn receive(ui: &MainWindow, state: &Rc<RefCell<State>>, generation: Option<u64>,
                 .into(),
             );
         }
-        Response::Screenshots(shots) => {
-            let unavailable = shots.is_empty();
-            let gallery = shots
-                .into_iter()
-                .map(|shot| PackageScreenshot {
-                    preview: Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-                        shot.pixels.as_raw(),
-                        shot.pixels.width(),
-                        shot.pixels.height(),
-                    )),
-                    label: shot.label.into(),
-                    credit: shot.credit.into(),
-                })
-                .collect::<Vec<_>>();
-            ui.set_gallery(ModelRc::new(VecModel::from(gallery)));
-            ui.set_screenshot_status(
-                if unavailable {
-                    "No verified screenshots found. You can try again."
-                } else {
-                    ""
-                }
-                .into(),
-            );
-            ui.set_status(
-                if unavailable {
-                    "Screenshots unavailable"
-                } else {
-                    "Screenshots loaded"
-                }
-                .into(),
-            );
-        }
         Response::Batch(action, eligible, skipped) => {
             if eligible.is_empty() {
                 let reason = skipped
@@ -1202,10 +1275,8 @@ fn receive(ui: &MainWindow, state: &Rc<RefCell<State>>, generation: Option<u64>,
                 ui.set_detail_text(format!("Could not verify this package with WinGet.\n\n{error}\n\nReview source agreements in Settings, check connectivity, then refresh.").into());
                 s.detail_ready = false;
             } else if s.view.page == 8 {
-                s.view.subtitle =
-                    "WinGet search unavailable. Showing matches from the embedded catalog.".into();
+                s.view.subtitle = "Could not complete this search. Refresh to try again.".into();
             } else if [3, 4].contains(&s.view.page) {
-                s.view.packages.clear();
                 s.view.subtitle =
                     "Could not load the WinGet inventory. See the status below and refresh.".into();
             } else if !s.detected {
@@ -1273,21 +1344,13 @@ fn navigate(ui: &MainWindow, state: &Rc<RefCell<State>>, page: i32) {
             "Featured & essential apps",
             "Editorial picks from the WinGet community catalog",
         ),
-        1 => (
-            "Discover apps",
-            "Browse the editorial catalog by collection or category.",
-        ),
-        2 => (
-            "Categories",
-            "Choose a category to browse the editorial catalog or look up its WinGet tag.",
-        ),
         3 => (
             "Your installed apps",
             "Packages recognized by WinGet and supported existing Scoop installs. Other sources are outside this inventory.",
         ),
         4 => (
-            "Keep good things current",
-            "Updates reported by WinGet. Select eligible apps, or review all before updating.",
+            "Updates",
+            "Select apps to review, or review all WinGet updates.",
         ),
         INSTALL_QUEUE_PAGE => (
             "Install Queue",
@@ -1297,8 +1360,12 @@ fn navigate(ui: &MainWindow, state: &Rc<RefCell<State>>, page: i32) {
     };
     s.view.heading = heading.into();
     s.view.subtitle = subtitle.into();
-    if page <= 2 {
-        s.view.packages = metadata::initial_packages(page == 0);
+    if matches!(page, 0 | 1) {
+        if page == 1 {
+            s.view.show_curated_discover();
+        } else {
+            s.view.packages = metadata::initial_packages(true);
+        }
         if s.detected && !s.inventory_known && s.installed.is_empty() {
             s.job(ui, ReadKind::Inventory(false));
         }
@@ -1325,7 +1392,7 @@ fn refresh(ui: &MainWindow, state: &Rc<RefCell<State>>) {
         3 => s.job(ui, ReadKind::Inventory(false)),
         4 => s.job(ui, ReadKind::Inventory(true)),
         6 => s.job(ui, ReadKind::Sources),
-        2 if s.view.tag_category.is_some() => {
+        1 if s.view.tag_category.is_some() => {
             if let Some(category) = s.view.tag_category.clone() {
                 s.job(ui, ReadKind::Category(category));
             }
@@ -1339,12 +1406,8 @@ fn refresh(ui: &MainWindow, state: &Rc<RefCell<State>>) {
             }
         }
         8 => {
-            if s.view.scoop_searched {
-                s.search_scoop(ui, true);
-            } else {
-                let query = s.view.query.clone();
-                s.job(ui, ReadKind::Search(query));
-            }
+            let query = s.view.query.clone();
+            s.job(ui, ReadKind::Search(query, true));
         }
         _ => {
             if !s.detected {
@@ -1354,12 +1417,6 @@ fn refresh(ui: &MainWindow, state: &Rc<RefCell<State>>) {
             }
         }
     }
-}
-
-fn clear_gallery(ui: &MainWindow) {
-    ui.set_preview_index(0);
-    ui.set_gallery(ModelRc::default());
-    ui.set_screenshot_status("".into());
 }
 
 fn open_app(ui: &MainWindow, state: &Rc<RefCell<State>>, id: &str) {
@@ -1382,7 +1439,6 @@ fn open_app(ui: &MainWindow, state: &Rc<RefCell<State>>, id: &str) {
 
 fn present_details(ui: &MainWindow, s: &mut State, package: Package) {
     ui.set_details_expanded(false);
-    clear_gallery(ui);
     ui.set_detail_action("Install".into());
     let mut detail = detail_item(&package, s, "", false);
     if package.installed.is_some() && package.manageable() {
@@ -1392,7 +1448,7 @@ fn present_details(ui: &MainWindow, s: &mut State, package: Package) {
     ui.set_detail_ready(false);
     ui.set_detail_actionable(false);
     ui.set_detail_installed(false);
-    ui.set_detail_scoop_result(package.scoop_catalog.is_some());
+    ui.set_detail_scoop_result(package.source == scoop::SOURCE);
     ui.set_detail_scoop_manifest(
         package
             .scoop_catalog
@@ -1420,23 +1476,28 @@ fn prepare_action(ui: &MainWindow, state: &Rc<RefCell<State>>, action: &str) {
         return;
     }
     let mut s = state.borrow_mut();
+    if platform::package_manager_setup_running()
+        && matches!(
+            action,
+            "primary"
+                | "uninstall"
+                | "selected"
+                | "all"
+                | "install-selected"
+                | "uninstall-selected"
+        )
+    {
+        ui.set_status(
+            "Wait for the package-manager setup or repair window to close before changing apps."
+                .into(),
+        );
+        return;
+    }
     if s.manager.is_stopping() {
         ui.set_status("SlimStore is closing. Reopen it to start new operations.".into());
         return;
     }
     match action {
-        "load-screenshots" => {
-            if s.view.page == 7
-                && !ui.get_busy()
-                && let Some(package) = &s.view.details
-                && screenshots::available(package)
-            {
-                let package = package.clone();
-                ui.set_screenshot_status("".into());
-                s.job(ui, ReadKind::Screenshots(package));
-            }
-            return;
-        }
         "search-scoop" => {
             if !ui.get_busy() {
                 s.search_scoop(ui, false);
@@ -1447,28 +1508,6 @@ fn prepare_action(ui: &MainWindow, state: &Rc<RefCell<State>>, action: &str) {
         "detect-scoop" => {
             if !ui.get_busy() {
                 s.job(ui, ReadKind::DetectScoop);
-            }
-            return;
-        }
-        "scoop-instructions" => {
-            if let Some(row) = s
-                .view
-                .details
-                .as_ref()
-                .and_then(|p| p.scoop_catalog.as_deref())
-            {
-                let extras = if row.bucket == "extras" {
-                    "\n\nIf Extras is missing, use scoop bucket add extras. Scoop requires Git to add buckets."
-                } else {
-                    ""
-                };
-                platform::information(
-                    &format!(
-                        "Open PowerShell under your usual Windows account. Review the package and its bucket before running this command.\n\nscoop install {}{extras}\n\nScoop manages the installation and subsequent updates.",
-                        row.qualified()
-                    ),
-                    false,
-                );
             }
             return;
         }
@@ -1514,7 +1553,7 @@ fn prepare_action(ui: &MainWindow, state: &Rc<RefCell<State>>, action: &str) {
                 let count = selection.len();
                 let packages = selection.values().cloned().collect();
                 s.job(ui, ReadKind::Batch(verb, packages));
-                ui.set_status(format!("Checking {count} selected packages with WinGet…").into());
+                ui.set_status(format!("Checking {count} selected apps…").into());
             }
             return;
         }
@@ -1696,9 +1735,17 @@ fn set_scoop_status(ui: &MainWindow, available: bool) {
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let winget = Winget::detect();
+    let winget_available = winget.executable.is_some();
     let scoop = Scoop::detect();
     let ui = MainWindow::new()?;
     ui.set_app_version(concat!(env!("CARGO_PKG_VERSION"), ".0").into());
+    ui.set_winget_available(winget_available);
+    if !winget_available {
+        ui.set_backend_status(
+            "WinGet was not found. Use Repair WinGet in Settings. Scoop search is available."
+                .into(),
+        );
+    }
     let weak = ui.as_weak();
     let (sender, receiver) = mpsc::channel();
     let generation = Arc::new(AtomicU64::new(0));
@@ -1774,7 +1821,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         storage,
         settings,
         search_timer: slint::Timer::default(),
-        resize_timer: slint::Timer::default(),
         backend: String::new(),
         detected: false,
     }));
@@ -1841,6 +1887,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         3 => s.job(&ui, ReadKind::Inventory(false)),
                         4 => s.job(&ui, ReadKind::Inventory(true)),
+                        1 if s.view.packages.is_empty() && s.view.tag_category.is_some() => {
+                            if let Some(category) = s.view.tag_category.clone() {
+                                s.job(&ui, ReadKind::Category(category));
+                            }
+                        }
                         page if install_page(page)
                             && s.detected
                             && !s.inventory_known
@@ -1982,6 +2033,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             else {
                 return;
             };
+            if platform::package_manager_setup_running() {
+                ui.set_status(
+                    "Wait for the package-manager setup or repair window to close before reviewing another change."
+                        .into(),
+                );
+                return;
+            }
             let Ok(serial) = key.parse::<u64>() else {
                 return;
             };
@@ -2018,13 +2076,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     state.search_timer.stop();
                     if state.view.page == 8 {
                         state.view.page = 1;
-                        state.view.packages = metadata::initial_packages(false);
-                        state.view.heading = "Discover apps".into();
+                        state.view.show_curated_discover();
                         state.view.category = 0;
                         state.view.collection = 0;
                         ui.set_results_y(0.);
-                        state.view.subtitle =
-                            "Browse the editorial catalog by collection or category.".into();
                         render(&ui, &state);
                     }
                     return;
@@ -2045,20 +2100,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             s.view.winget_search_note.clear();
                             s.view.heading = format!("Results for “{}”", s.view.query);
                             s.view.subtitle =
-                                "Searching WinGet. Embedded catalog matches appear first.".into();
+                                "Searching WinGet; local matches are shown while results load."
+                                    .into();
                             s.view.category = 0;
                             s.view.collection = 0;
                             let query = s.view.query.clone();
-                            let needle = query.to_lowercase();
-                            s.view.packages = metadata::initial_packages(false)
-                                .into_iter()
-                                .filter(|p| {
-                                    p.id.to_lowercase().contains(&needle)
-                                        || p.name.to_lowercase().contains(&needle)
-                                })
-                                .collect();
+                            s.view.packages = local_search_matches(&query);
                             ui.set_results_y(0.);
-                            s.job(&ui, ReadKind::Search(query));
+                            s.job(&ui, ReadKind::Search(query, false));
                             render(&ui, &s);
                         }
                     },
@@ -2072,12 +2121,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_filter(move |category, sort| {
             if let Some(ui) = w.upgrade() {
                 let mut s = s.borrow_mut();
-                if s.view.page == 2 && s.view.category != category {
+                if s.view.page == 1 && s.view.tag_category.is_some() && s.view.category != category
+                {
                     s.cancel_read(&ui);
-                    s.view.tag_category = None;
-                    s.view.packages = metadata::initial_packages(false);
-                    s.view.heading = "Categories".into();
-                    s.view.subtitle = "Choose a category to browse the editorial catalog or look up its WinGet tag.".into();
+                    s.view.show_curated_discover();
+                    ui.set_status("Showing curated apps.".into());
                 }
                 s.view.category = category;
                 s.view.sort = sort;
@@ -2093,37 +2141,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_search_category(move || {
             if let Some(ui) = w.upgrade() {
                 let mut s = s.borrow_mut();
+                if s.view.page != 1 || ui.get_busy() {
+                    return;
+                }
                 let Some(category) = CATEGORIES.get(s.view.category as usize).copied() else {
                     return;
                 };
-                if metadata::category_tag(category).is_none() {
+                if !ui.get_winget_available() || discover_query(category).is_none() {
                     return;
                 }
-                s.view.collection = 0;
-                s.view.heading = format!("Explore {category}");
-                s.view.subtitle = "Live packages classified by their WinGet manifest tags".into();
+                s.view.heading = "Discover apps".into();
+                s.view.subtitle = "Searching WinGet for more apps…".into();
                 s.view.tag_category = Some(category.into());
                 ui.set_results_y(0.);
                 s.job(&ui, ReadKind::Category(category.into()));
                 render(&ui, &s);
             }
-        });
-    }
-    {
-        let s = state.clone();
-        let w = weak.clone();
-        ui.on_reflow(move || {
-            let s2 = s.clone();
-            let w = w.clone();
-            s.borrow().resize_timer.start(
-                slint::TimerMode::SingleShot,
-                Duration::from_millis(60),
-                move || {
-                    if let Some(ui) = w.upgrade() {
-                        render(&ui, &s2.borrow());
-                    }
-                },
-            );
         });
     }
     {
@@ -2170,6 +2203,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     let link_window = weak.clone();
+    let link_state = state.clone();
     ui.on_link(move |key| match key.as_str() {
         "artwork" | "source" => {
             let Some(ui) = link_window.upgrade().filter(|ui| !ui.get_confirm_visible()) else { return };
@@ -2184,10 +2218,65 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             ui.set_confirm_information(true);
             ui.set_confirm_visible(true);
         }
-        "help" => platform::open("https://learn.microsoft.com/windows/package-manager/winget/"),
+        "repair-winget" => {
+            let Some(ui) = link_window.upgrade() else {
+                return;
+            };
+            if ui.get_busy() || link_state.borrow().manager.pending() > 0 {
+                platform::information(
+                    "Wait for the current WinGet or Scoop work to finish before starting package-manager repair.",
+                    false,
+                );
+                return;
+            }
+            let accepted = platform::information(
+                "Run the WinGet repair?\n\nThis downloads the NuGet provider and Microsoft.WinGet.Client module from PowerShell Gallery, then runs Repair-WinGetPackageManager -AllUsers. Windows will ask for administrator approval. The elevated PowerShell window will show progress and any errors. After it closes, restart SlimStore so it can detect the repaired WinGet installation.\n\nContinue?",
+                true,
+            );
+            if accepted {
+                if let Err(error) = platform::repair_winget() {
+                        platform::message(&error);
+                }
+            }
+        }
         "scoop-setup" => {
-            if platform::information("Open the official Scoop setup guide?\n\nScoop installs for your Windows account and adds its shims to your user PATH. After setup, return here and choose Check for Scoop.", true) {
-                platform::open("https://github.com/ScoopInstaller/Install#readme");
+            let Some(ui) = link_window.upgrade() else {
+                return;
+            };
+            if ui.get_busy() || link_state.borrow().manager.pending() > 0 {
+                platform::information(
+                    "Wait for the current WinGet or Scoop work to finish before installing Scoop.",
+                    false,
+                );
+                return;
+            }
+            if platform::information("Install Scoop for this Windows account using the official installer at https://get.scoop.sh?\n\nSetup may set the PowerShell execution policy to RemoteSigned for CurrentUser if no explicit policy is configured, and adds Scoop shims to your user PATH. SlimStore will not override an explicitly configured restrictive policy. It does not request administrator rights. SlimStore must run as a standard user. The visible PowerShell window will show progress and errors. After successful setup closes, SlimStore will detect Scoop automatically.\n\nContinue?", true) {
+                let monitor_window = link_window.clone();
+                match platform::install_scoop(move |success| {
+                    let _ = monitor_window.upgrade_in_event_loop(move |ui| {
+                        if success {
+                            ui.set_status("Scoop setup finished. Checking availability…".into());
+                            ui.invoke_action("detect-scoop".into());
+                        } else {
+                            ui.set_status(
+                                "Scoop setup did not complete. Review the PowerShell output before trying again."
+                                    .into(),
+                            );
+                        }
+                    });
+                }) {
+                    Ok(()) => {
+                        if let Some(ui) = link_window.upgrade() {
+                            ui.set_status(
+                                "Scoop setup is running. SlimStore will check it automatically when it finishes."
+                                    .into(),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        platform::message(&error);
+                    }
+                }
             }
         }
         "sources" => {
@@ -2279,6 +2368,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return HideWindow;
             }
             if !s.manager.is_stopping() {
+                s.cancel_read(&ui);
                 s.pending = Some(Pending::Close);
                 ui.set_confirm_title("Operations are still active".into());
                 ui.set_confirm_text("Confirm to cancel queued operations. Let any active installer finish before closing SlimStore.".into());
@@ -2324,4 +2414,83 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     STATE.with(|slot| *slot.borrow_mut() = None);
     UI_WEAK.with(|slot| *slot.borrow_mut() = None);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_review_keeps_selection_order_and_reports_skipped_apps() {
+        let selection = (0..8)
+            .map(|index| Package {
+                id: format!("Example.App{index}"),
+                ..Default::default()
+            })
+            .collect();
+        let progress = RefCell::new(Vec::new());
+        let (eligible, skipped) = review_batch(
+            selection,
+            |package| {
+                if package.id.ends_with('3') {
+                    Err(AppError("Already installed.\nExtra details".into()))
+                } else {
+                    Ok(package.clone())
+                }
+            },
+            || false,
+            |done, total| progress.borrow_mut().push((done, total)),
+        );
+        assert_eq!(
+            eligible.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            [
+                "Example.App0",
+                "Example.App1",
+                "Example.App2",
+                "Example.App4",
+                "Example.App5",
+                "Example.App6",
+                "Example.App7",
+            ]
+        );
+        assert_eq!(skipped, ["Example.App3: Already installed."]);
+        assert_eq!(
+            progress.into_inner(),
+            (1..8).map(|done| (done, 8)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn scoop_fallback_runs_after_clean_misses_and_winget_failures_only() {
+        let empty = winget::Table {
+            packages: Vec::new(),
+            skipped: 0,
+            ambiguous: false,
+        };
+        assert!(should_auto_search_scoop(Ok(&empty)));
+        assert!(should_auto_search_scoop(Err(&AppError(
+            "WinGet unavailable".into()
+        ))));
+
+        let unparsed = winget::Table {
+            skipped: 1,
+            packages: Vec::new(),
+            ambiguous: false,
+        };
+        assert!(!should_auto_search_scoop(Ok(&unparsed)));
+
+        let ambiguous = winget::Table {
+            ambiguous: true,
+            packages: Vec::new(),
+            skipped: 0,
+        };
+        assert!(!should_auto_search_scoop(Ok(&ambiguous)));
+
+        let with_results = winget::Table {
+            packages: vec![Package::default()],
+            skipped: 0,
+            ambiguous: false,
+        };
+        assert!(!should_auto_search_scoop(Ok(&with_results)));
+    }
 }

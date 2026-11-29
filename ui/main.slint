@@ -1,11 +1,10 @@
 import { Colors } from "theme.slint";
 import { AppCombo } from "combo.slint";
-import { Artwork, PackageScreenshot } from "artwork.slint";
-export { Artwork, PackageScreenshot }
+import { Artwork } from "artwork.slint";
+export { Artwork }
 import { Button, LineEdit, CheckBox, ScrollView, ListView, ProgressIndicator, Palette } from "std-widgets.slint";
 
 export struct AppItem { id: string, name: string, publisher: string, description: string, publisher-description: string, summary: string, license: string, website: string, notes: string, support-site: string, publisher-site: string, license-site: string, icon-slot: int, installed-version: string, available-version: string, source: string, status: string, status-version: string, initials: string, category: string, selected: bool, actionable: bool, tint: color }
-export struct AppRow { first: AppItem, second: AppItem, third: AppItem }
 export struct ActivityItem { key: string, title: string, status: string, summary: string, detail: string, cancellable: bool, reviewable: bool }
 
 component NavButton inherits Rectangle {
@@ -19,7 +18,7 @@ component NavButton inherits Rectangle {
     }
     height: 42px;
     border-radius: 8px;
-    background: active ? (Colors.dark ? #29294d : #ece9ff) : area.has-hover ? (Colors.dark ? #232838 : #eceef5) : transparent;
+    background: active ? Colors.accent-surface : area.has-hover ? Colors.elevated : transparent;
     border-width: focus.has-focus ? 2px : 0px;
     border-color: Colors.accent-ink;
     forward-focus: focus;
@@ -47,13 +46,13 @@ component AppScrollRail inherits Rectangle {
     in-out property <length> content-y;
     property <length> maximum: max(0px, root.content-height - root.page-size);
     property <length> thumb-height: root.maximum <= 0px ? root.height : min(root.height, max(32px, root.height * root.page-size / max(1px, root.content-height)));
-    property <length> thumb-y: root.maximum <= 0px ? 0px : (root.height - root.thumb-height) * (-root.content-y / root.maximum);
+    property <length> thumb-y: root.maximum <= 0px ? 0px : (root.height - root.thumb-height) * clamp(-root.content-y / root.maximum, 0, 1);
     property <length> drag-start-y: 0px;
     property <length> drag-start-scroll: 0px;
     property <bool> dragging: false;
     visible: root.maximum > 0px;
     Rectangle { x: 0px; width: 14px; height: root.height; background: Colors.scroll-track; border-radius: 7px; }
-    Rectangle { x: (root.width - (touch.has-hover ? 10px : 8px)) / 2; y: root.thumb-y; width: touch.has-hover ? 10px : 8px; height: root.thumb-height; background: touch.has-hover ? Colors.accent : Colors.scroll-thumb; border-radius: 6px; animate width, x, background { duration: 100ms; } }
+    Rectangle { x: (root.width - (touch.has-hover ? 10px : 8px)) / 2; y: root.thumb-y; width: touch.has-hover ? 10px : 8px; height: root.thumb-height; background: touch.has-hover ? Colors.scroll-thumb.mix(Colors.accent-ink, 60%) : Colors.scroll-thumb; border-radius: 6px; animate width, x, background { duration: 100ms; } }
     touch := TouchArea {
         scroll-event(event) => {
             root.content-y = clamp(root.content-y + event.delta-y, -root.maximum, 0px);
@@ -83,20 +82,25 @@ component AppScrollRail inherits Rectangle {
 }
 
 component AppScrollArea inherits Rectangle {
+    in property <bool> overlay-rail: false;
     in-out property <length> content-y <=> scroll.content-y;
     out property <length> content-height <=> scroll.content-height;
     out property <length> visible-height <=> scroll.visible-height;
     out property <length> visible-width <=> scroll.visible-width;
+    public function scroll-page(direction: int) {
+        root.content-y = clamp(root.content-y - direction * root.visible-height,
+            min(0px, root.visible-height - root.content-height), 0px);
+    }
     scroll := ScrollView {
         x: 0px; y: 0px;
-        width: max(1px, root.width - 40px);
+        width: max(1px, root.width - (root.overlay-rail ? 0px : 20px));
         height: root.height;
         content-width: self.width;
         vertical-scrollbar-policy: ScrollBarPolicy.always-off;
         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
         @children
     }
-    AppScrollRail { x: root.width - 26px; y: 0px; width: 14px; height: root.height; page-size: root.visible-height; content-height: root.content-height; content-y <=> root.content-y; }
+    AppScrollRail { x: root.width - 18px; y: 0px; width: 14px; height: root.height; page-size: root.visible-height; content-height: root.content-height; content-y <=> root.content-y; }
 }
 
 component CaptionButton inherits Rectangle {
@@ -127,6 +131,7 @@ component CaptionButton inherits Rectangle {
 
 component HeaderIconButton inherits Rectangle {
     in property <image> glyph;
+    in property <bool> close-glyph: false;
     in property <string> label;
     in property <string> count;
     in property <bool> enabled: true;
@@ -135,7 +140,7 @@ component HeaderIconButton inherits Rectangle {
     height: 38px;
     border-radius: 8px;
     border-width: 1px;
-    border-color: focus.has-focus ? Colors.accent : Colors.border;
+    border-color: focus.has-focus ? Colors.accent-ink : Colors.border;
     background: area.pressed ? Colors.border : area.has-hover ? Colors.elevated : Colors.panel;
     forward-focus: focus;
     focus := FocusScope {
@@ -147,7 +152,8 @@ component HeaderIconButton inherits Rectangle {
     }
     HorizontalLayout { padding-left: 10px; padding-right: 10px; spacing: 5px;
         Rectangle { width: 18px;
-            Image { source: root.glyph; width: 18px; height: 18px; x: 0; y: (parent.height - self.height) / 2; colorize: root.enabled ? Colors.text : Colors.muted; opacity: root.enabled ? 1 : 0.5; image-fit: contain; }
+            if !root.close-glyph: Image { source: root.glyph; width: 18px; height: 18px; x: 0; y: (parent.height - self.height) / 2; colorize: root.enabled ? Colors.text : Colors.muted; opacity: root.enabled ? 1 : 0.5; image-fit: contain; }
+            if root.close-glyph: Path { width: 16px; height: 16px; x: 1px; y: (parent.height - self.height) / 2; viewbox-width: 16; viewbox-height: 16; stroke: Colors.text; stroke-width: 1.3px; commands: "M4 4 L12 12 M12 4 L4 12"; }
         }
         if root.count != "": Text { text: root.count; color: Colors.accent-ink; font-size: 12px; vertical-alignment: center; }
     }
@@ -162,7 +168,7 @@ component LayoutToggle inherits Rectangle {
     in-out property <bool> list-mode: false;
     forward-focus: focus;
     border-width: focus.has-focus ? 1px : 0px;
-    border-color: Colors.accent;
+    border-color: Colors.accent-ink;
     focus := FocusScope {
         key-pressed(event) => {
             if event.text == Key.LeftArrow { root.list-mode = false; return accept; }
@@ -196,6 +202,7 @@ component AppIcon inherits Rectangle {
     property <bool> can-load-metadata: Artwork.metadata-enabled && root.item.icon-slot > 0;
     property <image> local-art: Artwork.local-icons[root.item.icon-slot];
     property <image> art: root.local-art.width > 0 ? root.local-art : root.can-load ? Artwork.online-icons[root.item.icon-slot] : @image-url("");
+    property <int> art-contrast: Artwork.icon-contrast[root.item.icon-slot];
     function fetch() { if root.item.icon-slot > 0 { Artwork.request-icon(root.item.icon-slot); } }
     init => { root.fetch(); }
     changed can-load => { root.fetch(); }
@@ -203,7 +210,10 @@ component AppIcon inherits Rectangle {
     changed can-load-metadata => { root.fetch(); }
     changed item => { root.fetch(); }
     border-radius: 12px;
-    background: art.width > 0 ? Colors.elevated : root.item.tint;
+    background: art.width == 0 ? root.item.tint.mix(#151b2a, 80%)
+        : Colors.dark && root.art-contrast < 0 ? #b8c3d2
+        : !Colors.dark && root.art-contrast > 0 ? #35425b
+        : Colors.elevated;
     if art.width > 0: Image {
         source: root.art;
         width: parent.width - 14px; height: parent.height - 14px;
@@ -219,7 +229,7 @@ component PackageStatus inherits VerticalLayout {
     in property <AppItem> item;
     alignment: center;
     spacing: 2px;
-    Text { text: root.item.status; color: Colors.accent-ink; font-size: 11px; overflow: elide; }
+    Text { text: root.item.status; color: root.item.status == "Installed" ? Colors.success : root.item.status == "Update available" ? Colors.attention : Colors.muted; font-size: 11px; overflow: elide; }
     if root.item.status-version != "": Text {
         text: root.item.status-version; color: Colors.muted; font-size: 11px; overflow: elide;
     }
@@ -235,7 +245,7 @@ component AppCard inherits Rectangle {
     background: Colors.panel;
     border-radius: Colors.card-radius;
     border-width: 1px;
-    border-color: hover.has-hover || root.item.selected ? Colors.accent : Colors.border;
+    border-color: hover.has-hover || root.item.selected ? Colors.accent-ink : Colors.border;
     animate border-color { duration: 140ms; }
     hover := TouchArea {
         enabled: root.selection-mode && root.item.actionable && root.selection-enabled;
@@ -279,7 +289,7 @@ component AppListRow inherits Rectangle {
     background: Colors.panel;
     border-radius: Colors.card-radius;
     border-width: 1px;
-    border-color: hover.has-hover || (root.selection-mode && root.item.selected) ? Colors.accent : Colors.border;
+    border-color: hover.has-hover || (root.selection-mode && root.item.selected) ? Colors.accent-ink : Colors.border;
     hover := TouchArea {
         enabled: root.selection-mode && root.item.actionable && root.selection-enabled;
         clicked => { root.select(root.item.id, !root.item.selected); }
@@ -337,10 +347,12 @@ component AppGridCell inherits Rectangle {
 }
 
 component AppGridRow inherits Rectangle {
-    in property <AppRow> app-row;
+    in property <[AppItem]> apps;
+    in property <int> start-index;
     in property <bool> selection-mode;
     in property <bool> selection-enabled: true;
     in property <int> columns;
+    property <AppItem> empty-item;
     callback open(string);
     callback select(string, bool);
     horizontal-stretch: 1;
@@ -348,36 +360,21 @@ component AppGridRow inherits Rectangle {
     HorizontalLayout {
         spacing: Colors.card-gap;
         padding-bottom: Colors.card-gap;
-        AppGridCell { item: root.app-row.first; selection-mode: root.selection-mode; selection-enabled: root.selection-enabled; open(id) => { root.open(id); } select(id, checked) => { root.select(id, checked); } }
-        AppGridCell { item: root.app-row.second; selection-mode: root.selection-mode; selection-enabled: root.selection-enabled; open(id) => { root.open(id); } select(id, checked) => { root.select(id, checked); } }
-        if root.columns >= 3: AppGridCell { item: root.app-row.third; selection-mode: root.selection-mode; selection-enabled: root.selection-enabled; open(id) => { root.open(id); } select(id, checked) => { root.select(id, checked); } }
+        for column in root.columns: AppGridCell {
+            property <int> app-index: root.start-index + column;
+            item: self.app-index < root.apps.length ? root.apps[self.app-index] : root.empty-item;
+            selection-mode: root.selection-mode; selection-enabled: root.selection-enabled;
+            open(id) => { root.open(id); }
+            select(id, checked) => { root.select(id, checked); }
+        }
     }
 }
 
-component GalleryTile inherits Rectangle {
-    in property <image> source;
-    in property <string> label;
-    callback clicked();
-    width: 202px; height: 130px;
-    border-radius: Colors.card-radius;
-    background: Colors.panel;
-    border-width: 1px;
-    border-color: thumb.has-hover || focus.has-focus ? Colors.accent : Colors.border;
-    forward-focus: focus;
-    focus := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Return || event.text == " " { root.clicked(); return accept; }
-            return reject;
-        }
-    }
-    VerticalLayout { padding: 8px; spacing: 4px;
-        Image { source: root.source; image-fit: contain; height: 88px; }
-        Text { text: root.label; color: Colors.text; horizontal-alignment: center; }
-    }
-    thumb := TouchArea { clicked => { focus.focus(); root.clicked(); } }
-    accessible-role: button;
-    accessible-label: "Preview " + root.label;
-    accessible-action-default => { root.clicked(); }
+component BrowseHeading inherits VerticalLayout {
+    in property <string> title-text;
+    in property <string> subtitle-text; spacing: 5px; min-width: 0px; horizontal-stretch: 1;
+    Text { text: root.title-text; color: Colors.text; font-size: 23px; font-weight: 700; wrap: word-wrap; overflow: elide; max-height: 58px; }
+    Text { text: root.subtitle-text; color: Colors.muted; font-size: 11px; wrap: word-wrap; }
 }
 
 export component MainWindow inherits Window {
@@ -397,24 +394,28 @@ export component MainWindow inherits Window {
     in-out property <string> query;
     in property <string> heading: "Your next favorite app is here.";
     in property <string> subtitle: "A considered collection. A simpler Windows experience.";
-    in property <[AppRow]> rows;
+    in property <[AppItem]> apps;
     in property <[ActivityItem]> activity;
     in property <[string]> categories;
     in property <[string]> collections;
-    in-out property <int> preview-index: 0;
-    in property <[PackageScreenshot]> gallery;
-    property <bool> preview-visible: root.preview-index > 0 && root.preview-index <= root.gallery.length;
-    in property <bool> screenshots-available: false;
-    in property <string> screenshot-status;
     in-out property <string> activity-log;
     in-out property <int> category-index: 0;
     in-out property <int> sort-index: 0;
     in-out property <int> collection-index: 0;
     in-out property <bool> list-mode: false;
-    out property <int> columns: root.list-mode || root.reviewing-install ? 1 : (root.width >= 1160px ? 3 : 2);
+    property <bool> stack-heading: root.width < 1000px && root.page == 1;
+    property <string> browse-title: root.page == 0 && root.width < 960px ? "Featured apps" : root.heading;
+    property <string> browse-subtitle: root.page == 0 && root.width < 960px ? "Curated WinGet apps" : root.subtitle;
+    out property <int> columns: root.list-mode || root.reviewing-install ? 1
+        : root.width >= 1650px ? 5
+        : root.width >= 1350px ? 4
+        : root.width >= 1050px ? 3
+        : 2;
     in property <bool> busy: false;
     in property <string> status: "Starting WinGet…";
     in property <string> backend-status;
+    in property <bool> winget-available: true;
+    out property <bool> winget-missing-notice-visible: root.page == 0 && !root.winget-available;
     in property <string> sources;
     in property <string> storage-status: "Memory only · no SlimStore files are written";
     in-out property <bool> persistent: false;
@@ -427,7 +428,7 @@ export component MainWindow inherits Window {
     in property <string> queue-block;
     in property <bool> queue-resumable: false;
     in-out property <length> results-y: 0px;
-    in property <int> result-count: 0;
+    out property <int> result-count: root.apps.length;
     in property <bool> inventory-known: false;
     in property <string> detail-text;
     in property <AppItem> detail;
@@ -441,6 +442,8 @@ export component MainWindow inherits Window {
     in property <string> scoop-status;
     in property <bool> scoop-detected;
     in property <bool> scoop-search-available;
+    in property <bool> discover-live: false;
+    in property <bool> discover-can-search: false;
     in-out property <bool> scoop-catalog-cache;
     in-out property <bool> scoop-additional-buckets;
     in-out property <bool> details-expanded: false;
@@ -451,14 +454,14 @@ export component MainWindow inherits Window {
     in property <int> install-count: 0;
     in property <int> uninstall-count: 0;
     in property <int> update-count: 0;
-    property <bool> install-page: root.page <= 2 || root.page == 8;
+    property <bool> install-page: root.page == 0 || root.page == 1 || root.page == 8;
     property <bool> reviewing-install: root.page == 9;
     property <bool> can-select: root.install-page || root.page == 3 || root.page == 4;
     property <int> change-count: root.page == 3 ? root.uninstall-count : root.page == 4 ? root.update-count : root.install-count;
     in property <bool> maximize-hover: false;
     in property <bool> maximize-pressed: false;
     in-out property <bool> confirm-visible: false;
-    out property <bool> modal-open: root.confirm-visible || root.preview-visible || root.activity-log != "";
+    out property <bool> modal-open: root.confirm-visible || root.activity-log != "";
     in property <string> confirm-title;
     in property <string> confirm-text;
     in property <bool> confirm-agreement-required: false;
@@ -485,11 +488,10 @@ export component MainWindow inherits Window {
     callback link(string);
     callback package-link(string);
     callback smoke-step();
-    callback reflow();
     callback minimize-window();
     callback maximize-window();
     callback native-theme-changed(bool);
-    changed columns => { root.results-y = 0px; root.reflow(); }
+    changed list-mode => { root.results-y = 0px; }
 
     init => { Colors.dark = root.dark; Colors.accent = root.accent; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     changed dark => { Colors.dark = root.dark; Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; root.native-theme-changed(root.dark); }
@@ -504,17 +506,27 @@ export component MainWindow inherits Window {
     }
 
     property <length> sidebar-width: root.width < 960px ? 178px : 218px;
+    property <bool> jump-to-managers: false;
+
+    function open-package-settings() {
+        root.jump-to-managers = true;
+        root.navigate(6);
+    }
+
+    changed activity-log => {
+        if root.activity-log == "" && root.page == 5 { downloads-nav.focus(); }
+    }
 
     public function sidebar-caption(x: length, y: length) -> bool {
         return x < root.sidebar-width
             && !root.modal-open
-            && !home-nav.contains(x,y) && !discover-nav.contains(x,y) && !categories-nav.contains(x,y)
+            && !home-nav.contains(x,y) && !discover-nav.contains(x,y)
             && !installed-nav.contains(x,y) && !updates-nav.contains(x,y)
             && !downloads-nav.contains(x,y) && !queue-nav.contains(x,y) && !settings-nav.contains(x,y);
     }
 
     Rectangle { x: 0px; y: 0px; width: root.width; height: root.height;
-        visible: !root.confirm-visible;
+        visible: !root.modal-open;
         accessible-role: groupbox;
         accessible-label: "SlimStore workspace";
     VerticalLayout { width: parent.width; height: parent.height; spacing: 0px;
@@ -533,6 +545,10 @@ export component MainWindow inherits Window {
                     HorizontalLayout { padding-left: 12px; padding-top: (root.header-height - 40px) / 2; padding-bottom: (root.header-height - 40px) / 2; spacing: 8px; alignment: stretch;
                         HeaderIconButton { cross-axis-self-alignment: center; glyph: @image-url("../assets/back.svg"); label: "Back"; enabled: root.can-back; clicked => { root.back(); } }
                         search-box := LineEdit { horizontal-stretch: 1; min-width: 120px; height: 40px; placeholder-text: "Search apps"; text <=> root.query; edited => { root.search(self.text); } accepted => { root.search(self.text); } }
+                        if root.query != "": HeaderIconButton {
+                            cross-axis-self-alignment: center; close-glyph: true; label: "Clear search";
+                            clicked => { root.query = ""; root.search(""); search-box.focus(); }
+                        }
                         HeaderIconButton { cross-axis-self-alignment: center; glyph: @image-url("../assets/downloads.svg"); label: "Downloads and activity"; count: root.operation-count > 0 ? root.operation-count : ""; clicked => { root.navigate(5); } }
                         HeaderIconButton { cross-axis-self-alignment: center; glyph: root.dark ? @image-url("../assets/sun.svg") : @image-url("../assets/moon.svg"); label: root.dark ? "Switch to light theme" : "Switch to dark theme"; clicked => { root.theme-index = root.dark ? 1 : 2; root.settings-changed(); } }
                     }
@@ -549,7 +565,6 @@ export component MainWindow inherits Window {
             VerticalLayout { padding: 12px; spacing: 5px;
                 home-nav := NavButton { label: "Home"; glyph: @image-url("../assets/home.svg"); active: root.page == 0; clicked => { root.navigate(0); } }
                 discover-nav := NavButton { label: "Discover"; glyph: @image-url("../assets/discover.svg"); active: root.page == 1; clicked => { root.navigate(1); } }
-                categories-nav := NavButton { label: "Categories"; glyph: @image-url("../assets/categories.svg"); active: root.page == 2; clicked => { root.navigate(2); } }
                 Rectangle { height: 10px; }
                 Text { text: "YOUR LIBRARY"; color: Colors.muted; font-size: 9px; letter-spacing: 1px; height: 23px; }
                 installed-nav := NavButton { label: "Installed Apps"; glyph: @image-url("../assets/installed.svg"); active: root.page == 3; clicked => { root.navigate(3); } }
@@ -566,8 +581,19 @@ export component MainWindow inherits Window {
         }
         Rectangle { width: 1px; background: Colors.border; }
         VerticalLayout { width: root.width - root.sidebar-width - 1px; vertical-stretch: 1; spacing: 0px;
-            if root.page <= 4 || root.page == 8 || root.reviewing-install: VerticalLayout { vertical-stretch: 1; padding: Colors.page-padding; spacing: 14px;
-                if root.page == 0: Rectangle { height: root.height < 650px ? 112px : 148px; border-radius: 16px; background: @linear-gradient(115deg, #293a76 0%, #6052ba 65%, #8a62cc 100%);
+            if root.can-select || root.reviewing-install: VerticalLayout { vertical-stretch: 1; padding: Colors.page-padding; spacing: 14px;
+                if root.winget-missing-notice-visible: Rectangle {
+                    height: 76px; border-radius: 12px; background: Colors.panel;
+                    border-width: 1px; border-color: Colors.accent-ink;
+                    HorizontalLayout { padding: 12px; spacing: 12px;
+                        VerticalLayout { spacing: 3px; vertical-stretch: 1;
+                            Text { text: "WinGet was not found on this PC"; color: Colors.text; font-size: 14px; font-weight: 600; }
+                            Text { text: "Use Repair WinGet in Settings. You can still search for Scoop apps."; color: Colors.muted; font-size: 11px; wrap: word-wrap; vertical-stretch: 1; }
+                        }
+                        Button { text: "Open Settings"; width: 118px; height: 34px; cross-axis-self-alignment: center; clicked => { root.open-package-settings(); } }
+                    }
+                }
+                if root.page == 0 && root.winget-available: Rectangle { height: root.height < 650px ? 112px : 148px; border-radius: 16px; background: @linear-gradient(115deg, #293a76 0%, #6052ba 65%, #8a62cc 100%);
                     HorizontalLayout { padding: root.height < 650px ? 12px : 18px; spacing: 18px;
                         VerticalLayout { spacing: 5px;
                             Text { text: "Explore the WinGet catalog"; color: white; font-size: 23px; font-weight: 700; }
@@ -579,11 +605,10 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                if root.stack-heading: BrowseHeading { title-text: root.browse-title; subtitle-text: root.browse-subtitle; }
                 HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
-                    VerticalLayout { spacing: 5px; min-width: 0px; horizontal-stretch: 1;
-                        Text { text: root.heading; color: Colors.text; font-size: 23px; font-weight: 700; wrap: word-wrap; overflow: elide; max-height: 58px; }
-                        Text { text: root.subtitle; color: Colors.muted; font-size: 11px; wrap: word-wrap; }
-                    }
+                    if root.stack-heading: Rectangle { horizontal-stretch: 1; }
+                    if !root.stack-heading: BrowseHeading { title-text: root.browse-title; subtitle-text: root.browse-subtitle; }
                     if (root.can-select || root.reviewing-install) && root.change-count > 0: Button {
                         text: "Clear selection"; width: 112px; height: 34px; enabled: !root.busy;
                         clicked => { root.action("clear-selection"); }
@@ -598,17 +623,21 @@ export component MainWindow inherits Window {
                             else { root.action(root.page == 3 ? "uninstall-selected" : "install-selected"); }
                         }
                     }
+                    if root.page == 1 && root.winget-available && root.discover-can-search && !root.discover-live: Button {
+                        text: "Show more apps"; width: 132px; height: 34px;
+                        enabled: !root.busy;
+                        clicked => { root.search-category(); }
+                    }
                     if root.page == 4: Button { text: "Update selected"; width: 112px; height: 34px; enabled: root.update-count > 0 && !root.busy; clicked => { root.action("selected"); } }
                     if root.page == 4: Button { text: "Update all…"; width: 92px; height: 34px; enabled: root.result-count > 0 && !root.busy; clicked => { root.action("all"); } }
-                    if !root.reviewing-install: Button { text: "Refresh"; width: 82px; height: 34px; clicked => { root.refresh(); } }
+                    if !root.reviewing-install: Button { text: "Refresh"; width: 82px; height: 34px; enabled: !root.busy; clicked => { root.refresh(); } }
                 }
                 if !root.reviewing-install: HorizontalLayout { spacing: 10px;
-                    AppCombo { window-height: root.height; model: root.categories; current-index <=> root.category-index; selected(value) => { root.filter(root.category-index, root.sort-index); } horizontal-stretch: 1; }
-                    if root.page == 1: AppCombo { window-height: root.height; model: root.collections; current-index <=> root.collection-index; selected(value) => { root.filter(root.category-index, root.sort-index); } width: root.width < 960px ? 145px : 176px; }
-                    if root.page != 0 && (root.page != 4 || root.width >= 960px): AppCombo { window-height: root.height; model: [root.page == 1 ? "Catalog order" : "Default order", "Name A–Z", "Name Z–A"]; current-index <=> root.sort-index; selected(value) => { root.filter(root.category-index, root.sort-index); } width: 128px; }
+                    AppCombo { label: "Filter by category"; window-height: root.height; model: root.categories; current-index <=> root.category-index; selected(value) => { root.filter(root.category-index, root.sort-index); } horizontal-stretch: 1; }
+                    if root.page == 1: AppCombo { label: "Filter by collection"; window-height: root.height; model: root.collections; current-index <=> root.collection-index; selected(value) => { root.filter(root.category-index, root.sort-index); } width: root.width < 960px ? 145px : 176px; }
+                    if root.page != 0: AppCombo { label: "Sort apps"; window-height: root.height; model: [root.page == 1 && !root.discover-live ? "Catalog order" : "Default order", "Name A–Z", "Name Z–A"]; current-index <=> root.sort-index; selected(value) => { root.filter(root.category-index, root.sort-index); } width: 128px; }
                     LayoutToggle { list-mode <=> root.list-mode; }
                 }
-                if root.page == 2 && root.category-index > 0 && root.category-index < 15: Button { text: "Find more in this category through WinGet"; enabled: root.category-index > 0 && root.category-index < 15; clicked => { root.search-category(); } }
                 if root.page == 8 && root.scoop-search-available: HorizontalLayout {
                     Button { text: "Also search Scoop"; width: 150px; height: 34px; enabled: !root.busy; clicked => { root.action("search-scoop"); } }
                     Rectangle { horizontal-stretch: 1; }
@@ -621,44 +650,59 @@ export component MainWindow inherits Window {
                 }
                 if root.result-count == 0 && !root.reviewing-install: VerticalLayout { spacing: 12px;
                     Rectangle { vertical-stretch: 1; }
-                    Text { text: root.busy ? "Finding your apps…" : "Nothing to show here yet"; color: Colors.text; font-size: 22px; horizontal-alignment: center; }
-                    Text { text: root.busy ? "You can keep browsing while SlimStore works." : "Try a different search or category, or refresh your library."; color: Colors.muted; horizontal-alignment: center; }
+                    Text { text: root.busy ? "Finding apps…" : root.page == 4 ? "No updates to show" : root.page == 8 ? "No matching apps" : "No apps to show"; color: Colors.text; font-size: 22px; horizontal-alignment: center; }
+                    Text {
+                        text: root.busy ? "You can keep browsing while SlimStore works."
+                            : root.page == 4 || root.page == 3 ? "Refresh to check your library again, or choose a different category."
+                            : root.page == 8 ? "Try another app name or package ID."
+                            : root.page == 1 && root.discover-live ? "Choose a different category or collection."
+                            : "Choose a different category or collection.";
+                        color: Colors.muted; wrap: word-wrap; horizontal-alignment: center;
+                    }
                     Rectangle { vertical-stretch: 1; }
                 }
-                if root.result-count > 0 && (root.list-mode || root.reviewing-install): browse-pane := Rectangle { vertical-stretch: 1;
-                    property <bool> overflow: root.rows.length * 86px > self.height;
-                    browse-list := ListView { x: 0px; y: 0px; width: parent.width - (parent.overflow ? 28px : 0px); height: parent.height; content-y <=> root.results-y; horizontal-stretch: 1; vertical-stretch: 1; vertical-scrollbar-policy: ScrollBarPolicy.always-off; horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                        for row in root.rows: Rectangle { height: 86px;
-                        AppListRow { width: parent.width; y: 0px;
-                            item: row.first;
-                            selection-mode: root.can-select; review-mode: root.reviewing-install; selection-enabled: !root.busy;
-                            open(id) => { root.open-app(id); }
-                            select(id, checked) => { root.select-app(id, checked); }
-                        }
+                if root.result-count > 0: results-pane := Rectangle { vertical-stretch: 1;
+                    property <int> row-count: ceil(root.result-count / root.columns);
+                    property <length> row-height: root.columns == 1 ? 86px : 200px;
+                    property <length> rows-height: self.row-count * self.row-height;
+                    property <length> scroll-limit: max(0px, self.rows-height - self.height);
+                    changed scroll-limit => {
+                        root.results-y = clamp(root.results-y, -self.scroll-limit, 0px);
+                    }
+                    ListView {
+                        x: 0px; y: 0px;
+                        width: parent.width - (parent.scroll-limit > 0px ? 28px : 0px);
+                        height: parent.height;
+                        content-y <=> root.results-y;
+                        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                        for row in results-pane.row-count: Rectangle {
+                            height: results-pane.row-height;
+                            if root.columns == 1: AppListRow {
+                                width: parent.width; y: 0px;
+                                item: root.apps[row];
+                                selection-mode: root.can-select; review-mode: root.reviewing-install; selection-enabled: !root.busy;
+                                open(id) => { root.open-app(id); }
+                                select(id, checked) => { root.select-app(id, checked); }
+                            }
+                            if root.columns > 1: AppGridRow {
+                                width: parent.width; y: 0px;
+                                apps: root.apps; start-index: row * root.columns; columns: root.columns;
+                                selection-mode: root.can-select; selection-enabled: !root.busy;
+                                open(id) => { root.open-app(id); }
+                                select(id, checked) => { root.select-app(id, checked); }
+                            }
                         }
                     }
-                    AppScrollRail { x: parent.width - 14px; y: 0px; width: 14px; height: parent.height; page-size: browse-list.height; content-height: browse-list.content-height; content-y <=> browse-list.content-y; }
-                }
-                if root.result-count > 0 && !root.list-mode && !root.reviewing-install: grid-pane := Rectangle { vertical-stretch: 1;
-                    property <bool> overflow: root.rows.length * 200px > self.height;
-                    grid-list := ListView { x: 0px; y: 0px; width: parent.width - (parent.overflow ? 28px : 0px); height: parent.height; content-y <=> root.results-y; horizontal-stretch: 1; vertical-stretch: 1; vertical-scrollbar-policy: ScrollBarPolicy.always-off; horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                        for row in root.rows: AppGridRow {
-                            app-row: row;
-                            selection-mode: root.can-select; selection-enabled: !root.busy;
-                            columns: root.columns;
-                            open(id) => { root.open-app(id); }
-                            select(id, checked) => { root.select-app(id, checked); }
-                        }
-                    }
-                    AppScrollRail { x: parent.width - 14px; y: 0px; width: 14px; height: parent.height; page-size: grid-list.height; content-height: grid-list.content-height; content-y <=> grid-list.content-y; }
+                    AppScrollRail { x: parent.width - 14px; y: 0px; width: 14px; height: parent.height; page-size: parent.height; content-height: parent.rows-height; content-y <=> root.results-y; }
                 }
             }
-            if root.page == 7: details-area := AppScrollArea { vertical-stretch: 1;
+            if root.page == 7: details-area := AppScrollArea { vertical-stretch: 1; overlay-rail: true;
                 property <string> publisher-description: root.detail.publisher-description != "" ? root.detail.publisher-description : Artwork.descriptions[root.detail.icon-slot];
                 VerticalLayout {
                     width: min(1000px, details-area.visible-width);
                     x: (details-area.visible-width - self.width) / 2;
-                    padding: Colors.page-padding; spacing: 18px;
+                    padding: Colors.page-padding; spacing: 16px; alignment: start;
                     HorizontalLayout { height: 68px; spacing: 14px;
                         AppIcon { width: 64px; height: 64px; cross-axis-self-alignment: center; item: root.detail; }
                         VerticalLayout { horizontal-stretch: 1; cross-axis-self-alignment: center; vertical-stretch: 0; spacing: 3px;
@@ -667,24 +711,21 @@ export component MainWindow inherits Window {
                             Text { text: root.detail.id; color: Colors.accent-ink; font-size: 11px; overflow: elide; }
                         }
                         HorizontalLayout { cross-axis-self-alignment: center; spacing: 7px;
-                            if root.detail-action != "Installed" && !root.detail-scoop-result: Button { text: root.detail-action; primary: true; width: 82px; height: 36px; enabled: root.detail-ready && root.detail-actionable; clicked => { root.action("primary"); } }
+                            if root.detail-action != "Installed" && (!root.detail-scoop-result || root.scoop-detected): Button { text: root.detail-action; primary: true; width: 82px; height: 36px; enabled: root.detail-ready && root.detail-actionable && !root.busy; clicked => { root.action("primary"); } }
                             if root.detail-installed && root.detail.source != "scoop": Button { text: "Uninstall"; width: 77px; height: 36px; enabled: root.detail-ready && root.detail-actionable; clicked => { root.action("uninstall"); } }
-                            Button { text: "Refresh"; width: 70px; height: 36px; clicked => { root.refresh(); } }
+                            if root.detail-scoop-result && root.detail-scoop-manifest: Button { text: "View manifest"; width: 110px; height: 36px; enabled: !root.busy; clicked => { root.action("scoop-manifest"); } }
+                            Button { text: "Refresh"; width: 70px; height: 36px; enabled: !root.busy; clicked => { root.refresh(); } }
                         }
                     }
                     if root.busy: ProgressIndicator { indeterminate: true; height: 4px; }
-                    if root.detail-scoop-result: HorizontalLayout { spacing: 8px;
-                        if root.detail-ready && root.detail-actionable: Button { text: "Review install"; primary: true; height: 36px; enabled: !root.busy; clicked => { root.action("primary"); } }
-                        if !root.scoop-detected: Button { text: "Install Scoop"; primary: true; height: 36px; clicked => { root.link("scoop-setup"); } }
-                        if !root.scoop-detected: Button { text: "Check for Scoop"; height: 36px; enabled: !root.busy; clicked => { root.action("detect-scoop"); } }
-                        if root.scoop-detected && !root.detail-installed: Button { text: "Scoop instructions"; height: 36px; clicked => { root.action("scoop-instructions"); } }
-                        if root.detail-scoop-manifest: Button { text: "View manifest"; height: 36px; clicked => { root.action("scoop-manifest"); } }
+                    if root.detail-scoop-result && !root.scoop-detected: HorizontalLayout { spacing: 8px;
+                        Button { text: "Open Settings"; primary: true; height: 36px; clicked => { root.open-package-settings(); } }
                         Rectangle { horizontal-stretch: 1; }
                     }
                     if root.detail-scoop-result && root.detail-scoop-note != "": Text { text: root.detail-scoop-note; color: Colors.muted; wrap: word-wrap; font-size: 12px; }
                     if root.detail.summary != "" || details-area.publisher-description != "": Rectangle {
                         background: Colors.panel; border-radius: Colors.card-radius; border-width: 1px; border-color: Colors.border;
-                        VerticalLayout { padding: 16px; spacing: 8px;
+                        VerticalLayout { padding: 16px; spacing: 8px; alignment: start;
                             Text { text: "Overview"; color: Colors.text; font-size: 16px; font-weight: 600; }
                             if root.detail.summary != "": Text { text: root.detail.summary; color: Colors.text; wrap: word-wrap; }
                             if details-area.publisher-description != "": Text { text: root.detail-scoop-result ? "Description from Scoop" : "Description from the WinGet catalog"; color: Colors.muted; font-size: 12px; font-weight: 600; }
@@ -692,7 +733,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     Rectangle { background: Colors.panel; border-radius: Colors.card-radius; border-width: 1px; border-color: Colors.border;
-                        VerticalLayout { padding: 16px; spacing: 9px;
+                        VerticalLayout { padding: 16px; spacing: 9px; alignment: start;
                             Text { text: "Package information"; color: Colors.text; font-size: 16px; font-weight: 600; }
                             HorizontalLayout { spacing: 12px;
                                 VerticalLayout { horizontal-stretch: 1; spacing: 3px; Text { text: "Installed version"; color: Colors.muted; font-size: 11px; } Text { text: root.detail-ready ? (root.detail.installed-version != "" ? root.detail.installed-version : "Not installed") : (root.busy ? "Checking…" : "Unverified"); color: Colors.text; overflow: elide; } }
@@ -708,23 +749,6 @@ export component MainWindow inherits Window {
                                 if root.detail.license-site != "": Button { text: "View license"; width: 94px; height: 36px; clicked => { root.package-link("license"); } }
                             }
                         }
-                    }
-                    if root.screenshots-available: VerticalLayout { spacing: 8px;
-                        HorizontalLayout { spacing: 10px;
-                            Text { text: "Screenshots"; color: Colors.text; font-size: 16px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                            if root.gallery.length == 0: Button {
-                                text: "Load screenshots online"; height: 36px; enabled: !root.busy;
-                                clicked => { root.action("load-screenshots"); }
-                            }
-                        }
-                        if root.screenshot-status != "": Text { text: root.screenshot-status; color: Colors.muted; font-size: 12px; wrap: word-wrap; }
-                        if root.gallery.length > 0: HorizontalLayout { alignment: start; spacing: 12px;
-                            for shot[i] in root.gallery: GalleryTile {
-                                source: shot.preview; label: shot.label;
-                                clicked => { root.preview-index = i + 1; }
-                            }
-                        }
-                        if root.gallery.length > 0: Text { text: root.gallery[0].credit; color: Colors.muted; font-size: 12px; }
                     }
                     HorizontalLayout {
                         Button { text: root.detail-scoop-result ? (root.details-expanded ? "Hide Scoop details" : "Show Scoop details") : (root.details-expanded ? "Hide WinGet output" : "Show full WinGet output"); height: 36px; clicked => { root.details-expanded = !root.details-expanded; } }
@@ -758,7 +782,13 @@ export component MainWindow inherits Window {
                                 VerticalLayout { padding-top: 10px; padding-bottom: 10px; padding-left: 15px; padding-right: 15px; spacing: 5px;
                                     HorizontalLayout { height: 34px; spacing: 10px;
                                         Text { text: job.title; color: Colors.text; font-weight: 600; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
-                                        Text { text: job.status; color: Colors.accent-ink; vertical-alignment: center; }
+                                        Text {
+                                            text: job.status; vertical-alignment: center;
+                                            color: job.status == "Completed" ? Colors.success
+                                                : job.status == "Failed" ? Colors.danger
+                                                : job.reviewable || job.status == "Restart required" || job.status == "Check installed state" ? Colors.attention
+                                                : Colors.muted;
+                                        }
                                         if job.cancellable: Button { text: "Cancel queued"; width: 112px; clicked => { root.cancel(job.key); } }
                                         if job.reviewable: Button { text: "Review again"; width: 112px; enabled: !root.busy; clicked => { root.review-operation(job.key); } }
                                         if job.detail != "": Button { text: "View log"; width: 90px; clicked => { root.activity-log = job.detail; } }
@@ -771,13 +801,22 @@ export component MainWindow inherits Window {
                     AppScrollRail { x: parent.width - 14px; y: 0px; width: 14px; height: parent.height; page-size: activity-list.height; content-height: activity-list.content-height; content-y <=> activity-list.content-y; }
                 }
             }
-            if root.page == 6: settings-area := AppScrollArea { vertical-stretch: 1;
-                VerticalLayout { width: min(760px, settings-area.visible-width - 32px); x: (settings-area.visible-width - self.width) / 2; padding-top: 20px; padding-bottom: 24px; spacing: 14px;
+            if root.page == 6: settings-area := AppScrollArea { vertical-stretch: 1; overlay-rail: true;
+                Timer {
+                    interval: 30ms;
+                    running: root.jump-to-managers;
+                    triggered => {
+                        settings-area.content-y = clamp(14px - manager-card.y,
+                            min(0px, settings-area.visible-height - settings-area.content-height), 0px);
+                        root.jump-to-managers = false;
+                    }
+                }
+                VerticalLayout { width: min(760px, settings-area.visible-width - 48px); x: (settings-area.visible-width - self.width) / 2; padding-top: 20px; padding-bottom: 24px; spacing: 14px; alignment: start;
                     Text { text: "Settings"; color: Colors.text; font-size: 22px; font-weight: 700; height: 30px; }
                     Rectangle { background: Colors.panel; border-radius: 12px; border-width: 1px; border-color: Colors.border;
                         VerticalLayout { padding: 14px; spacing: 9px;
                             Text { text: "Appearance"; color: Colors.text; font-size: 16px; font-weight: 600; }
-                            HorizontalLayout { height: 40px; Text { text: "Theme"; color: Colors.muted; vertical-alignment: center; horizontal-stretch: 1; } AppCombo { window-height: root.height; model: ["System", "Light", "Dark"]; current-index <=> root.theme-index; selected(value) => { root.settings-changed(); } width: 180px; height: 36px; } }
+                            HorizontalLayout { height: 40px; Text { text: "Theme"; color: Colors.muted; vertical-alignment: center; horizontal-stretch: 1; } AppCombo { label: "Theme"; window-height: root.height; model: ["System", "Light", "Dark"]; current-index <=> root.theme-index; selected(value) => { root.settings-changed(); } width: 180px; height: 36px; } }
                             CheckBox { text: "Use the Windows accent color for SlimStore highlights"; checked <=> root.accent-enabled; height: 40px; toggled => { root.settings-changed(); } }
                         }
                     }
@@ -792,26 +831,27 @@ export component MainWindow inherits Window {
                             Button { text: "Clear session metadata cache"; width: 200px; height: 36px; clicked => { root.clear-cache(); } }
                         }
                     }
-                    Rectangle { background: Colors.panel; border-radius: 12px; border-width: 1px; border-color: Colors.border;
+                    manager-card := Rectangle { background: Colors.panel; border-radius: 12px; border-width: 1px; border-color: Colors.border;
                         VerticalLayout { padding: 14px; spacing: 8px;
                             Text { text: "Package managers & sources"; color: Colors.text; font-size: 16px; font-weight: 600; }
                             Text { text: root.backend-status; color: Colors.muted; wrap: word-wrap; font-size: 11px; }
-                            Text { text: root.scoop-status; color: Colors.muted; wrap: word-wrap; font-size: 11px; }
-                            HorizontalLayout { spacing: 8px;
-                                if !root.scoop-detected: Button { text: "Install Scoop"; width: 118px; height: 36px; clicked => { root.link("scoop-setup"); } }
-                                Button { text: "Check for Scoop"; width: 132px; height: 36px; enabled: !root.busy; clicked => { root.action("detect-scoop"); } }
-                                Rectangle { horizontal-stretch: 1; }
+                            HorizontalLayout { spacing: 8px; alignment: start;
+                                Button { text: "Repair WinGet"; width: 124px; height: 36px; enabled: !root.busy; clicked => { root.link("repair-winget"); } }
+                                Button { text: "Refresh sources"; width: 124px; height: 36px; enabled: !root.busy; clicked => { root.refresh(); } }
                             }
-                            CheckBox { text: "Cache the Scoop catalog beside SlimStore.exe"; checked <=> root.scoop-catalog-cache; height: 40px; toggled => { root.settings-changed(); } }
+                            Text { text: root.scoop-status; color: Colors.muted; wrap: word-wrap; font-size: 11px; }
+                            HorizontalLayout { spacing: 8px; alignment: start;
+                                if !root.scoop-detected: Button { text: "Install Scoop"; width: 118px; height: 36px; enabled: !root.busy; clicked => { root.link("scoop-setup"); } }
+                                Button { text: "Check for Scoop"; width: 132px; height: 36px; enabled: !root.busy; clicked => { root.action("detect-scoop"); } }
+                            }
+                            CheckBox { text: "Cache the Scoop catalog locally"; checked <=> root.scoop-catalog-cache; height: 40px; toggled => { root.settings-changed(); } }
                             CheckBox { text: "Search additional buckets already configured in Scoop"; checked <=> root.scoop-additional-buckets; height: 40px; toggled => { root.settings-changed(); } }
                             CheckBox { text: "Accept configured WinGet source agreements"; checked <=> root.source-consent; height: 40px; toggled => { root.settings-changed(); } }
                             Text { text: "Source requests may disclose your region or other required data. Package agreements are confirmed separately for each operation."; color: Colors.muted; wrap: word-wrap; font-size: 11px; }
-                            HorizontalLayout { spacing: 6px;
+                            HorizontalLayout { spacing: 8px; alignment: start;
                                 Button { text: "Agreement info"; width: 130px; height: 36px; clicked => { root.link("sources"); } }
-                                Button { text: "WinGet help"; width: 112px; height: 36px; clicked => { root.link("help"); } }
-                                Button { text: "Refresh sources"; width: 124px; height: 36px; clicked => { root.refresh(); } }
+                                Button { text: root.sources-expanded ? "Hide configured sources" : "Show configured sources"; height: 36px; clicked => { root.sources-expanded = !root.sources-expanded; } }
                             }
-                            Button { text: root.sources-expanded ? "Hide configured sources" : "Show configured sources"; height: 34px; clicked => { root.sources-expanded = !root.sources-expanded; } }
                             if root.sources-expanded: Text { text: root.sources; color: Colors.muted; wrap: word-wrap; font-size: 11px; }
                         }
                     }
@@ -833,7 +873,7 @@ export component MainWindow inherits Window {
             Rectangle { height: 36px; background: Colors.panel;
                 HorizontalLayout { padding-left: 24px; padding-right: 20px; spacing: 10px;
                     Text { text: root.busy ? "◌" : "●"; color: Colors.accent-ink; width: 15px; vertical-alignment: center; }
-                    Text { text: root.status; color: Colors.muted; font-size: 11px; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                    Text { text: root.status; color: Colors.muted; font-size: 11px; wrap: word-wrap; max-lines: 2; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
                 }
             }
         }
@@ -844,46 +884,32 @@ export component MainWindow inherits Window {
         x: 0px; y: 0px; width: root.width; height: root.height;
         border-width: 1px; border-color: Colors.dark ? #3b4558 : #cbd3df;
     }
-    if root.preview-visible: Rectangle {
-        x: 0; y: 0; width: root.width; height: root.height; background: #000000ae;
-        TouchArea { clicked => { root.preview-index = 0; } }
-        preview-focus := FocusScope {
-            init => { self.focus(); }
-            key-pressed(event) => {
-                if event.text == Key.Escape { root.preview-index = 0; return accept; }
-                return reject;
-            }
+    if root.activity-log != "": FocusScope {
+        x: 0; y: 0; width: root.width; height: root.height;
+        init => { close-log.focus(); }
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape { root.activity-log = ""; return accept; }
+            if event.text == Key.PageDown { log-area.scroll-page(1); return accept; }
+            if event.text == Key.PageUp { log-area.scroll-page(-1); return accept; }
+            return reject;
         }
-        Rectangle {
-            x: 24px; y: 24px; width: parent.width - 48px; height: parent.height - 48px;
-            border-radius: Colors.card-radius; background: Colors.panel;
-            TouchArea { }
-            VerticalLayout { padding: 14px; spacing: 10px;
-                HorizontalLayout { spacing: 10px;
-                    Text { text: root.gallery[root.preview-index - 1].label; color: Colors.text; font-size: 17px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                    Button { text: "Close preview"; height: 36px; clicked => { root.preview-index = 0; } }
-                }
-                Image { vertical-stretch: 1; source: root.gallery[root.preview-index - 1].preview; image-fit: contain; }
-                Text { text: root.gallery[root.preview-index - 1].credit; color: Colors.muted; font-size: 12px; }
-            }
-        }
-    }
-    if root.activity-log != "": Rectangle {
-        x: 0; y: 0; width: root.width; height: root.height; background: #00000088;
+        Rectangle { background: Colors.panel.mix(Colors.bg, 30%); }
         TouchArea { clicked => { root.activity-log = ""; } }
         Rectangle {
             width: min(780px, root.width - 56px); height: min(540px, root.height - 56px);
             x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
-            border-radius: Colors.card-radius; background: Colors.panel;
+            border-radius: Colors.card-radius; background: Colors.panel; border-width: 1px; border-color: Colors.border;
+            accessible-role: groupbox;
+            accessible-label: "Operation log";
             TouchArea { }
             VerticalLayout { padding: 16px; spacing: 12px;
                 HorizontalLayout {
                     Text { text: "Operation log"; color: Colors.text; font-size: 18px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                    Button { text: "Close"; height: 36px; clicked => { root.activity-log = ""; } }
+                    close-log := Button { text: "Close"; height: 36px; clicked => { root.activity-log = ""; } }
                 }
                 log-area := AppScrollArea {
                     VerticalLayout { width: log-area.visible-width; padding-right: 8px;
-                        Text { text: root.activity-log; color: Colors.text; wrap: word-wrap; }
+                        Text { text: root.activity-log; color: Colors.text; wrap: char-wrap; }
                     }
                 }
             }
@@ -894,9 +920,11 @@ export component MainWindow inherits Window {
         init => { dismiss.focus(); }
         capture-key-pressed(event) => {
             if event.text == Key.Escape { root.confirmed(false); return accept; }
+            if event.text == Key.PageDown { review.scroll-page(1); return accept; }
+            if event.text == Key.PageUp { review.scroll-page(-1); return accept; }
             return reject;
         }
-        Rectangle { width: min(570px, root.width - 70px); height: 380px; x: (root.width - self.width) / 2; y: (root.height - self.height) / 2; border-radius: 17px; background: Colors.panel; border-width: 1px; border-color: Colors.border;
+        Rectangle { width: min(570px, root.width - 70px); height: min(root.height - 64px, root.confirm-information ? 380px : 450px); x: (root.width - self.width) / 2; y: (root.height - self.height) / 2; border-radius: 17px; background: Colors.panel; border-width: 1px; border-color: Colors.border;
             accessible-role: groupbox;
             accessible-label: root.confirm-title;
             VerticalLayout { padding: 26px; spacing: 16px;
@@ -908,9 +936,9 @@ export component MainWindow inherits Window {
                     }
                 }
                 if root.confirm-agreement-required: CheckBox { text: "I accept the publisher's package and installer agreements"; checked <=> root.package-consent; }
-                HorizontalLayout {
-                    dismiss := Button { text: root.confirm-information ? "Close" : "Cancel"; primary: root.confirm-information; clicked => { root.confirmed(false); } }
-                    if !root.confirm-information: Button { text: "Confirm"; primary: true; enabled: !root.confirm-agreement-required || root.package-consent; clicked => { root.confirmed(true); } }
+                HorizontalLayout { alignment: end; spacing: 8px;
+                    dismiss := Button { text: root.confirm-information ? "Close" : "Cancel"; width: 108px; height: 36px; primary: root.confirm-information; clicked => { root.confirmed(false); } }
+                    if !root.confirm-information: Button { text: "Confirm"; width: 108px; height: 36px; primary: true; enabled: !root.confirm-agreement-required || root.package-consent; clicked => { root.confirmed(true); } }
                 }
             }
         }

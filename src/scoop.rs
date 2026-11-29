@@ -31,10 +31,6 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn catalog_key(self) -> (&'static str, &'static str) {
-        (self.bucket, self.name)
-    }
-
     #[cfg(test)]
     pub fn qualified(self) -> String {
         format!("{}/{}", self.bucket, self.name)
@@ -90,6 +86,7 @@ pub struct Reviewed {
     pub name: String,
     pub version: String,
     pub url: String,
+    pub manifest_url: String,
     manifest_hash: [u8; 32],
 }
 
@@ -316,43 +313,6 @@ impl Scoop {
         }
     }
 
-    fn manifest(&self, bucket: &str, name: &str) -> Option<Vec<u8>> {
-        scoop_catalog::manifest_path(bucket, name)?;
-        let path = self
-            .root
-            .join("buckets")
-            .join(bucket)
-            .join("bucket")
-            .join(format!("{name}.json"));
-        let parent = path.parent()?;
-        let expected_parent = fs::canonicalize(&self.root)
-            .ok()?
-            .join("buckets")
-            .join(bucket)
-            .join("bucket");
-        if fs::canonicalize(parent).ok()? != expected_parent {
-            return None;
-        }
-        let expected = path.file_name()?.to_str()?;
-        let mut found = false;
-        // Scoop resolves same-named manifests recursively. Official Main and Extras
-        // are flat. Refuse a changed layout that could shadow this exact manifest.
-        for (index, item) in fs::read_dir(parent).ok()?.enumerate() {
-            let item = item.ok()?;
-            let file_type = item.file_type().ok()?;
-            if index >= 8_192 || !file_type.is_file() {
-                return None;
-            }
-            if item.file_name().to_str()?.eq_ignore_ascii_case(expected) {
-                if found {
-                    return None;
-                }
-                found = true;
-            }
-        }
-        found.then(|| small_file(&path, &self.root)).flatten()
-    }
-
     fn installed_entry(root: &Path, bucket: &str, name: &str) -> Result<Option<String>, AppError> {
         let app = root.join("apps").join(name);
         match app.symlink_metadata() {
@@ -391,10 +351,16 @@ impl Scoop {
         let installation = read_record("install")?;
         let bucket = installation["bucket"]
             .as_str()
-            .filter(|bucket| scoop_catalog::valid_name(bucket))?;
+            .filter(|bucket| scoop_catalog::valid_name(bucket))
+            .map(str::to_owned)
+            .or_else(|| {
+                installation["url"]
+                    .as_str()
+                    .and_then(|url| official_url_bucket(url, name))
+            })?;
         let manifest = read_record("manifest")?;
         manifest_version(&manifest)?;
-        Some((bucket.to_owned(), manifest))
+        Some((bucket, manifest))
     }
 
     pub fn installed_package(&self, id: &str) -> Option<Package> {
@@ -421,21 +387,27 @@ impl Scoop {
             })
     }
 
-    pub fn review_block(&self, row: &Row) -> Option<&'static str> {
+    pub fn review_block(&self, row: &Row, active: impl Fn() -> bool) -> Option<&'static str> {
         if scoop_catalog::official(&row.bucket).is_none() {
             return Some("Use Scoop directly for packages from additional buckets.");
         }
         if unsafe { IsUserAnAdmin() } != 0 {
             return Some("Run SlimStore in a standard-user session to review this install.");
         }
-        let Some(bytes) = self.manifest(&row.bucket, &row.name) else {
+        let Some(path) = scoop_catalog::manifest_path(&row.bucket, &row.name) else {
+            return Some("This Scoop package has an invalid official identity.");
+        };
+        if !active() {
+            return Some("Package review was canceled. Reopen the package to try again.");
+        }
+        let Some(manifest) = official_manifest(&path, active) else {
             return Some(
-                "Add or refresh this official bucket in Scoop to review the install here.",
+                "Could not verify the current official manifest. Check your connection and refresh.",
             );
         };
-        if !json(&bytes).is_some_and(|manifest| install_version(&manifest).is_some()) {
+        if install_version(&manifest).is_none() {
             return Some(
-                "Use Scoop directly for this package. SlimStore can review only compatible, hashed archives and executables without install scripts or dependencies.",
+                "SlimStore cannot safely install this manifest. It supports hashed archives and executables without installer scripts or dependencies.",
             );
         }
         None
@@ -561,22 +533,19 @@ impl Scoop {
             AppError("Open the package in Scoop to install from this bucket.".into())
         })?;
         self.check_can_install(bucket, name, winget, package, consent, &obsolete)?;
-        let bytes = self.manifest(bucket, name).ok_or_else(|| AppError(format!(
-            "Scoop's {bucket}/{name} manifest is missing or unreadable. Check the installed bucket in Scoop."
-        )))?;
+        let bytes = http::session()
+            .and_then(|session| session.get("raw.githubusercontent.com", &upstream_path, MANIFEST_LIMIT, || !obsolete()))
+            .filter(|_| !obsolete())
+            .ok_or_else(|| AppError(format!(
+                "Could not load the current official Scoop manifest for {bucket}/{name}. Check your connection and review again."
+            )))?;
         let local = json(&bytes)
-            .ok_or_else(|| AppError("Scoop returned an unreadable local manifest.".into()))?;
+            .ok_or_else(|| AppError("The official Scoop manifest was unreadable.".into()))?;
         let version = install_version(&local).ok_or_else(|| AppError(
             "This Scoop manifest is outside SlimStore's verified archive and executable install subset.".into()
         ))?;
-        let upstream = official_manifest(&upstream_path, || !obsolete());
         if obsolete() {
             return Err(AppError(REQUEST_SUPERSEDED.into()));
-        }
-        if upstream.as_ref() != Some(&local) {
-            return Err(AppError(format!(
-                "Could not match {bucket}/{name} to the current official Scoop manifest. Refresh the official bucket in Scoop and review again."
-            )));
         }
         let mut reviewed = package.clone();
         reviewed.version = version.into();
@@ -585,6 +554,9 @@ impl Scoop {
             name: name.into(),
             version: version.into(),
             url: manifest_url(&local).unwrap_or_default().into(),
+            manifest_url: scoop_catalog::raw_manifest_url(bucket, name).ok_or_else(|| {
+                AppError("Could not construct the official Scoop manifest URL.".into())
+            })?,
             manifest_hash: http::sha256(&bytes)
                 .ok_or_else(|| AppError("Could not verify the Scoop manifest hash.".into()))?,
         }));
@@ -656,24 +628,46 @@ impl Scoop {
             consent,
             &obsolete,
         )?;
-        let upstream = scoop_catalog::manifest_path(&reviewed.bucket, &reviewed.name)
-            .and_then(|path| official_manifest(&path, || !obsolete()));
+        let active = || !obsolete();
+        // Scoop fetches the manifest separately. Give it the exact commit we
+        // checked so a moving branch cannot swap installer instructions.
+        let upstream = (|| {
+            let session = http::session()?;
+            let repo = scoop_catalog::official(&reviewed.bucket)?;
+            let commit = session.get(
+                "api.github.com",
+                &format!("/repos/ScoopInstaller/{repo}/commits/master"),
+                256 * 1024,
+                active,
+            )?;
+            let commit = json(&commit)?;
+            let reference = commit["sha"].as_str()?;
+            if reference == "master" {
+                return None;
+            }
+            let path =
+                scoop_catalog::manifest_path_at(&reviewed.bucket, &reviewed.name, reference)?;
+            let bytes = session.get("raw.githubusercontent.com", &path, MANIFEST_LIMIT, active)?;
+            Some((format!("https://raw.githubusercontent.com{path}"), bytes))
+        })();
         if obsolete() {
             return Err(AppError(REQUEST_SUPERSEDED.into()));
         }
-        let local = self
-            .manifest(&reviewed.bucket, &reviewed.name)
-            .filter(|bytes| http::sha256(bytes) == Some(reviewed.manifest_hash))
-            .and_then(|bytes| json(&bytes));
-        if upstream.is_none() || local != upstream {
-            return Err(AppError(
+        let (manifest_url, _) = upstream
+            .filter(|(_, bytes)| {
+                http::sha256(bytes) == Some(reviewed.manifest_hash)
+                    && json(bytes).as_ref().and_then(install_version)
+                        == Some(reviewed.version.as_str())
+                    && scoop_catalog::raw_manifest_url(&reviewed.bucket, &reviewed.name).as_deref()
+                        == Some(reviewed.manifest_url.as_str())
+            })
+            .ok_or_else(|| AppError(
                 "The reviewed Scoop manifest changed or its official copy is unavailable. Review the install again.".into(),
-            ));
-        }
+            ))?;
         let script = self
             .launcher()
             .ok_or_else(|| AppError("The existing Scoop launcher could not be verified.".into()))?;
-        let command = self.install_command(&script, &reviewed.qualified());
+        let command = self.install_command(&script, &manifest_url);
         let output = run_process(command, "Scoop", true, obsolete, progress)?;
         let installed = Self::installed_entry(&self.root, &reviewed.bucket, &reviewed.name)
             .ok()
@@ -686,14 +680,14 @@ impl Scoop {
         ))
     }
 
-    fn install_command(&self, script: &Path, qualified: &str) -> Command {
+    fn install_command(&self, script: &Path, manifest_url: &str) -> Command {
         let mut command = Command::new(&self.powershell);
         command
             .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
             .arg(script)
             .args([
                 "install",
-                qualified,
+                manifest_url,
                 "--no-update-scoop",
                 "--independent",
                 "--arch",
@@ -704,6 +698,15 @@ impl Scoop {
             .env("SCOOP_GLOBAL", &self.global);
         command
     }
+}
+
+fn official_url_bucket(url: &str, app: &str) -> Option<String> {
+    let path = url.strip_prefix("https://raw.githubusercontent.com/")?;
+    let reference = path.split('/').nth(2)?;
+    ["main", "extras"].into_iter().find_map(|bucket| {
+        let expected = scoop_catalog::manifest_path_at(bucket, app, reference)?;
+        (expected.strip_prefix('/') == Some(path)).then(|| bucket.to_owned())
+    })
 }
 
 #[cfg(test)]
@@ -727,7 +730,8 @@ mod tests {
             powershell: "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe".into(),
         };
         let script = Path::new("C:/test/scoop/apps/scoop/current/bin/scoop.ps1");
-        let command = scoop.install_command(script, &entry.qualified());
+        let manifest_url = scoop_catalog::raw_manifest_url(entry.bucket, entry.name).unwrap();
+        let command = scoop.install_command(script, &manifest_url);
         let arguments: Vec<_> = command
             .get_args()
             .map(|arg| arg.to_str().unwrap())
@@ -741,12 +745,63 @@ mod tests {
                 "-File",
                 script.to_str().unwrap(),
                 "install",
-                "extras/dolphin",
+                manifest_url.as_str(),
                 "--no-update-scoop",
                 "--independent",
                 "--arch",
                 "64bit",
             ]
+        );
+    }
+
+    #[test]
+    fn direct_manifest_installs_are_recognized_only_for_the_exact_official_url() {
+        let url = scoop_catalog::raw_manifest_url("extras", "aurora").unwrap();
+        assert_eq!(official_url_bucket(&url, "aurora"), Some("extras".into()));
+        let pinned = url.replace("master", "43728af2e639fecb8a7af1cd68c29820a40de973");
+        assert_eq!(
+            official_url_bucket(&pinned, "aurora"),
+            Some("extras".into())
+        );
+        assert_eq!(
+            official_url_bucket(&url.replace("master", "main"), "aurora"),
+            None
+        );
+        assert_eq!(official_url_bucket(&url, "other"), None);
+        assert_eq!(
+            official_url_bucket(&url.replace("Extras", "Unknown"), "aurora"),
+            None
+        );
+        assert_eq!(official_url_bucket(&(url + "?download=1"), "aurora"), None);
+        assert_eq!(
+            scoop_catalog::raw_manifest_url("extras", "aurora").as_deref(),
+            Some(
+                "https://raw.githubusercontent.com/ScoopInstaller/Extras/master/bucket/aurora.json"
+            )
+        );
+    }
+
+    #[test]
+    fn reviewed_official_scoop_packages_can_queue_only_as_installs() {
+        let row = scoop_catalog::installed_row("extras", "aurora", &json!({"version":"0.8.1"}));
+        let reviewed = Reviewed {
+            bucket: "extras".into(),
+            name: "aurora".into(),
+            version: "0.8.1".into(),
+            url: "https://example.com/aurora.zip".into(),
+            manifest_url: scoop_catalog::raw_manifest_url("extras", "aurora").unwrap(),
+            manifest_hash: [7; 32],
+        };
+        let mut package = row.package(None);
+        package.scoop = Some(Box::new(reviewed));
+        let mut queue = crate::operations::Queue::default();
+        queue
+            .enqueue_group(vec![(package.clone(), "install")], false, true)
+            .unwrap();
+        assert!(
+            queue
+                .enqueue_group(vec![(package, "upgrade")], false, true)
+                .is_err()
         );
     }
 
@@ -777,6 +832,19 @@ mod tests {
             install_version(&json!({"version":"2.0","architecture":{"arm64":{}}})),
             None
         );
+    }
+
+    #[test]
+    fn aurora_extras_manifest_uses_the_supported_hashed_archive_subset() {
+        let manifest = json!({
+            "version": "0.8.1",
+            "url": "https://github.com/antonpup/Aurora/releases/download/v0.8.1/Aurora-v0.8.1.zip",
+            "hash": "7f9ebf301989d0f13640d21150c168ae9d4cc72cac59a1dccf7a42b30ccb89fc",
+            "bin": "aurora.exe",
+            "shortcuts": [["aurora.exe", "Aurora"]],
+            "suggest": {"vcredist": "extras/vcredist2022"}
+        });
+        assert_eq!(install_version(&manifest), Some("0.8.1"));
     }
 
     #[test]

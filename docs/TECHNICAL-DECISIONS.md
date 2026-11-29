@@ -50,7 +50,7 @@ After operations, cached installed state and details are invalidated; visible pa
 
 The embedded catalog is an editorial selection of exact IDs. Featured Apps, Top Apps (editorial picks), Essential Apps, Community Favorites, Developer Picks, and Creative Essentials are explicitly curated. There is no ratings/download-count provider and no trustworthy feed-wide update timestamp, so factual ratings, download rankings, and "Recently Updated" rankings are omitted. No giant package catalog is fetched.
 
-The category browser can search the corresponding WinGet manifest tags. Search is bounded to 250 results per request. Sorting uses application names or editorial order.
+Discover filters the curated catalog by category or collection. It can also search the corresponding WinGet manifest tag for a category, with up to 250 results per request. Sorting uses application names or the default result order.
 
 Visible cards try local Scoop executable resources, the opt-in portable icon cache, and checksum-pinned artwork. A miss triggers exact package metadata lookup, which can supply a hash-pinned WinGet icon or identify a publisher or project for dynamic discovery. UniGetUI metadata supplies candidates and the package manifest establishes project identity. SlimStore bounds network and image sizes. [Artwork source and selection](ARTWORK.md)
 
@@ -58,7 +58,7 @@ Visible cards try local Scoop executable resources, the opt-in portable icon cac
 
 Scoop Main and Extras are indexed on first use on a separate worker, using recent local official checkouts when available or bounded official archives read in memory. The compact catalog can be cached beside SlimStore by opting in. Exact package identity includes its bucket. WinGet failures and verified empty searches retain distinct states.
 
-SlimStore uses the existing Scoop PowerShell entry point for supported package installs under a standard-user session. Before review and launch, it rechecks installed state and matches the local manifest to the live official manifest. Scoop verifies the installer hash. The review excludes package-defined scripts and automatic dependency setup. Other results show instructions for Scoop. The app links to the official setup guide and can redetect Scoop in the same session. A failed WinGet change stays in Downloads because the installer may have partially changed the host.
+SlimStore uses the existing Scoop PowerShell entry point for supported package installs under a standard-user session. It fetches the exact manifest from the official Main or Extras raw URL, verifies the allowed manifest subset, and passes that URL to Scoop; users do not need to add a bucket or install Git. Before launch it rechecks the manifest and installed state. Scoop verifies the installer hash. The review excludes package-defined scripts, dependencies, and unsupported installer types. The Settings bootstrap runs the official per-user installer in a visible PowerShell window, refuses to override explicitly configured execution policies, and detects Scoop automatically when setup succeeds. Scoop updates and removals remain managed through Scoop itself. A failed WinGet change stays in Downloads because the installer may have partially changed the host.
 
 ## Storage and privacy
 
@@ -66,7 +66,7 @@ Settings and metadata start in memory. Opt-in settings are saved to `SlimStore-d
 
 SlimStore reads Windows' theme/accent registry values; it never changes them. System theme is detected on startup and when System is selected. Theme changes made outside SlimStore during the session may need reselecting System. The optional accent affects SlimStore highlights; Slint's built-in Fluent controls can also use the system accent.
 
-With online icons enabled, visible cards can request package metadata and artwork from WinGet, GitHub, and verified project hosts. SlimStore keeps decoded icons and public metadata in memory by default. The optional cache saves bounded thumbnail and public metadata files beside the executable on close. The **Load screenshots online** action can contact GitHub and verified project hosts while Details is open. Scoop catalog refreshes and install reviews contact GitHub independently of the icon setting. The system WinGet and publisher installers manage their own logs and telemetry. [Microsoft WinGet settings](https://github.com/microsoft/winget-cli/blob/master/doc/Settings.md#telemetry)
+With online icons enabled, visible cards can request package metadata and artwork from WinGet, GitHub, and verified project hosts. SlimStore keeps decoded icons and public metadata in memory by default. The optional cache saves bounded thumbnail and public metadata files beside the executable on close. Scoop catalog refreshes and install reviews contact GitHub independently of the icon setting. The system WinGet and publisher installers manage their own logs and telemetry. [Microsoft WinGet settings](https://github.com/microsoft/winget-cli/blob/master/doc/Settings.md#telemetry)
 
 ## Sources
 

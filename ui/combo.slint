@@ -4,6 +4,7 @@ import { Colors } from "theme.slint";
 // Keeps the standard combo box interaction model. The popup uses SlimStore surfaces.
 export component AppCombo inherits Rectangle {
     in property <[string]> model;
+    in property <string> label;
     in property <length> window-height;
     in-out property <int> current-index: 0;
     callback selected(string);
@@ -15,7 +16,7 @@ export component AppCombo inherits Rectangle {
     height: 36px;
     border-width: 1px;
     border-radius: 8px;
-    border-color: focus.has-focus || root.popup-focused ? Colors.accent : Colors.border;
+    border-color: focus.has-focus || root.popup-focused ? Colors.accent-ink : Colors.border;
     background: pointer.pressed ? Colors.border : pointer.has-hover ? Colors.elevated : Colors.panel;
     forward-focus: focus;
 
@@ -27,6 +28,7 @@ export component AppCombo inherits Rectangle {
     }
 
     accessible-role: combobox;
+    accessible-label: root.label;
     accessible-expandable: true;
     accessible-expanded: root.popup-focused;
     accessible-value: root.value;
@@ -83,7 +85,7 @@ export component AppCombo inherits Rectangle {
                             height: root.row-height;
                             border-radius: 5px;
                             background: option.has-hover ? Colors.elevated
-                                : index == root.current-index ? Colors.accent.mix(Colors.panel, 20%) : transparent;
+                                : index == root.current-index ? Colors.accent-surface : transparent;
                             Text { x: 8px; width: parent.width - 16px; height: parent.height; text: entry; color: index == root.current-index ? Colors.accent-ink : Colors.text; overflow: elide; vertical-alignment: center; }
                             option := TouchArea { clicked => { root.choose(index); popup.close(); } }
                             accessible-role: button;

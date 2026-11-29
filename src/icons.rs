@@ -31,11 +31,13 @@ use windows_sys::Win32::{
     },
 };
 const MAX_BYTES: usize = 512 * 1024;
+const ICON_WORKERS: usize = 4;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const ICO_SIGNATURE: &[u8] = b"\0\0\x01\0";
 const WINGET_ICONS: &str = include_str!("../catalog/online-icons.txt");
 const PUBLISHER_ICONS: &str = include_str!("../catalog/publisher-icons.txt");
 const UNIGET_ICONS: &str = include_str!("../catalog/uniget-icons.txt");
+const COMMUNITY_ICONS: &str = include_str!("../catalog/community-icons.txt");
 const RETRY_DELAY: Duration = Duration::from_secs(120);
 
 struct Asset {
@@ -127,7 +129,7 @@ fn index() -> &'static IconIndex {
                 },
             );
         }
-        for line in manifest_entries(PUBLISHER_ICONS) {
+        for line in manifest_entries(PUBLISHER_ICONS).chain(manifest_entries(COMMUNITY_ICONS)) {
             if let Some((id, rest)) = line.split_once('|')
                 && let Some(asset) = remote_asset(rest)
             {
@@ -161,14 +163,14 @@ fn download(session: &http::Session, asset: &Asset, active: impl Fn() -> bool) -
 fn decode(bytes: &[u8], format: image::ImageFormat) -> Option<image::DynamicImage> {
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
-    let side = if format == image::ImageFormat::Png {
-        512
-    } else {
+    let side = if format == image::ImageFormat::Ico {
         256
+    } else {
+        1024
     };
     limits.max_image_width = Some(side);
     limits.max_image_height = Some(side);
-    limits.max_alloc = Some(4 * 1024 * 1024);
+    limits.max_alloc = Some(12 * 1024 * 1024);
     reader.limits(limits);
     reader.decode().ok()
 }
@@ -216,10 +218,38 @@ fn thumbnail(bytes: &[u8], side: u32) -> Option<image::RgbaImage> {
     } else if bytes.starts_with(ICO_SIGNATURE) {
         // Some official assets have a largest frame the standard ICO decoder rejects.
         decode(bytes, image::ImageFormat::Ico).or_else(|| alternate_ico_frame(bytes))
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        decode(bytes, image::ImageFormat::Jpeg)
     } else {
         None
     }?;
     Some(icon.thumbnail(side, side).into_rgba8())
+}
+
+// Transparent artwork can vanish against a backing of the same brightness.
+// Only a strongly light or dark silhouette needs the opposite backing.
+fn icon_contrast(icon: &image::RgbaImage) -> i32 {
+    let (mut transparent, mut visible, mut dark, mut light) = (0, 0, 0, 0);
+    for pixel in icon.pixels() {
+        let [r, g, b, alpha] = pixel.0.map(u32::from);
+        if alpha < 32 {
+            transparent += 1;
+        } else if alpha >= 160 {
+            visible += 1;
+            let brightness = (54 * r + 183 * g + 19 * b) / 256;
+            dark += u32::from(brightness < 58);
+            light += u32::from(brightness > 219);
+        }
+    }
+    if visible == 0 || transparent * 16 < icon.width() * icon.height() {
+        0
+    } else if dark * 4 >= visible * 3 {
+        -1
+    } else if light * 4 >= visible * 3 {
+        1
+    } else {
+        0
+    }
 }
 
 fn local_pixels(path: &Path) -> Option<image::RgbaImage> {
@@ -328,6 +358,7 @@ pub struct Loader {
     slots: Rc<RefCell<Slots>>,
     online: Rc<VecModel<Image>>,
     local: Rc<VecModel<Image>>,
+    contrast: Rc<VecModel<i32>>,
     descriptions: Rc<VecModel<SharedString>>,
     queue: Arc<WorkQueue>,
     tickets: Arc<Vec<AtomicU64>>,
@@ -456,6 +487,7 @@ impl Loader {
         drop(slots);
         self.online.set_row_data(index, Image::default());
         self.local.set_row_data(index, Image::default());
+        self.contrast.set_row_data(index, 0);
         self.descriptions
             .set_row_data(index, SharedString::default());
         index as i32
@@ -533,12 +565,14 @@ struct WorkQueue {
     pending: Mutex<Option<VecDeque<Work>>>,
     available: Condvar,
     view: AtomicU64,
+    prefer_description: AtomicBool,
 }
 
 impl WorkQueue {
     fn new() -> Self {
         Self {
             pending: Mutex::new(Some(VecDeque::new())),
+            prefer_description: AtomicBool::new(true),
             ..Self::default()
         }
     }
@@ -565,12 +599,19 @@ impl WorkQueue {
             })
             .unwrap();
         let pending = guard.as_mut()?;
-        // Give the oldest pending description a turn before probing for more icons.
-        if let Some(index) = pending.iter().position(|work| work.description) {
-            pending.remove(index)
+        // Alternate when both types are waiting, keeping recent icon requests
+        // ahead of older ones as the user scrolls.
+        let description = || pending.iter().position(|work| work.description);
+        let icon = || pending.iter().rposition(|work| !work.description);
+        let index = if self.prefer_description.load(Ordering::Relaxed) {
+            description().or_else(icon)
         } else {
-            pending.pop_back()
-        }
+            icon().or_else(description)
+        }?;
+        let work = pending.remove(index)?;
+        self.prefer_description
+            .store(!work.description, Ordering::Relaxed);
+        Some(work)
     }
 
     fn defer_icon(&self, work: Work, tickets: &[AtomicU64]) -> bool {
@@ -615,9 +656,11 @@ pub fn attach(
     let count = pinned + DYNAMIC_SLOTS + 1;
     let online_model = Rc::new(VecModel::from(vec![Image::default(); count]));
     let local_model = Rc::new(VecModel::from(vec![Image::default(); count]));
+    let contrast_model = Rc::new(VecModel::from(vec![0; count]));
     let descriptions = Rc::new(VecModel::from(vec![SharedString::default(); count]));
     artwork.set_online_icons(ModelRc::from(online_model.clone()));
     artwork.set_local_icons(ModelRc::from(local_model.clone()));
+    artwork.set_icon_contrast(ModelRc::from(contrast_model.clone()));
     artwork.set_descriptions(ModelRc::from(descriptions.clone()));
     let slots = Rc::new(RefCell::new(Slots {
         dynamic: vec![None; DYNAMIC_SLOTS],
@@ -636,7 +679,7 @@ pub fn attach(
             }
         }
     });
-    for _ in 0..2 {
+    for _ in 0..ICON_WORKERS {
         let ui = ui.as_weak();
         let enabled = enabled.clone();
         let queue = queue.clone();
@@ -675,7 +718,8 @@ pub fn attach(
                     }
                     Some(data)
                 };
-                if work.description {
+                let icon_first = work.description && work.icon && work.pinned.is_some();
+                if work.description && !icon_first {
                     let cached = exact_key
                         .as_ref()
                         .and_then(|key| cache.get_metadata(key))
@@ -711,6 +755,7 @@ pub fn attach(
                                 ui.global::<Artwork>().invoke_icon_result(
                                     slot,
                                     Image::default(),
+                                    0,
                                     false,
                                     online,
                                     false,
@@ -759,7 +804,7 @@ pub fn attach(
                         } else {
                             let metadata = work.metadata.unwrap_or_else(fetch_metadata)?;
                             let start = Instant::now();
-                            let active = || active() && start.elapsed() < Duration::from_secs(6);
+                            let active = || active() && start.elapsed() < Duration::from_secs(8);
                             let image = crate::icon_discovery::load(
                                 session,
                                 work.request.as_ref()?,
@@ -778,6 +823,7 @@ pub fn attach(
                         Some(image)
                     })
                 });
+                let contrast = icon.as_ref().map_or(0, icon_contrast);
                 if !id.post(&ui, &queue, &tickets, move |ui, slot| {
                     let img = icon.map_or_else(Image::default, |icon| {
                         Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
@@ -787,7 +833,10 @@ pub fn attach(
                         ))
                     });
                     ui.global::<Artwork>()
-                        .invoke_icon_result(slot, img, from_local, online, true);
+                        .invoke_icon_result(slot, img, contrast, from_local, online, true);
+                    if icon_first {
+                        ui.global::<Artwork>().invoke_request_icon(slot);
+                    }
                 }) {
                     return;
                 }
@@ -906,13 +955,14 @@ pub fn attach(
         }
     });
     artwork.on_icon_result({
+        let contrast_model = contrast_model.clone();
         let (slots, online_model, local_model, enabled) = (
             slots.clone(),
             online_model.clone(),
             local_model.clone(),
             enabled.clone(),
         );
-        move |slot, image, from_local, online, tried_icon| {
+        move |slot, image, contrast, from_local, online, tried_icon| {
             let index = slot as usize;
             let mut slots = slots.borrow_mut();
             slots.pending.remove(&index);
@@ -926,6 +976,7 @@ pub fn attach(
             }
             drop(slots);
             if image.size().width > 0 {
+                contrast_model.set_row_data(index, contrast);
                 if from_local {
                     local_model.set_row_data(index, image);
                 } else {
@@ -940,6 +991,7 @@ pub fn attach(
         slots,
         online: online_model,
         local: local_model,
+        contrast: contrast_model,
         descriptions,
         queue,
         tickets,
@@ -949,6 +1001,23 @@ pub fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_transparent_icons_with_dominant_brightness_get_a_backing() {
+        use image::{Rgba, RgbaImage};
+        let icon = |fill| {
+            let mut pixels = RgbaImage::from_pixel(8, 8, Rgba(fill));
+            for x in 0..8 {
+                pixels.put_pixel(x, 0, Rgba([0, 0, 0, 0]));
+            }
+            pixels
+        };
+        assert_eq!(icon_contrast(&icon([0, 0, 0, 255])), -1);
+        assert_eq!(icon_contrast(&icon([255, 255, 255, 255])), 1);
+        assert_eq!(icon_contrast(&icon([61, 118, 208, 255])), 0);
+        let opaque = RgbaImage::from_pixel(8, 8, Rgba([0, 0, 0, 255]));
+        assert_eq!(icon_contrast(&opaque), 0);
+    }
 
     fn work(index: usize, description: bool) -> Work {
         Work {
@@ -984,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn descriptions_run_in_order_ahead_of_icon_probes() {
+    fn descriptions_and_icons_both_get_a_turn() {
         let queue = WorkQueue::new();
         let tickets = [const { AtomicU64::new(0) }; 4];
         queue.enqueue(work(0, false));
@@ -996,8 +1065,8 @@ mod tests {
         first.metadata = Some(None);
         assert!(queue.defer_icon(first, &tickets));
         queue.enqueue(work(3, false));
-        assert_eq!(queue.next().unwrap().id.index, 2);
         assert_eq!(queue.next().unwrap().id.index, 3);
+        assert_eq!(queue.next().unwrap().id.index, 2);
         assert_eq!(queue.next().unwrap().id.index, 0);
         assert!(matches!(queue.next().unwrap().metadata, Some(None)));
         queue.reset();
@@ -1006,14 +1075,14 @@ mod tests {
 
     #[test]
     fn artwork_is_keyed_by_exact_package_and_checksum() {
-        for manifest in [WINGET_ICONS, PUBLISHER_ICONS, UNIGET_ICONS] {
+        for manifest in [WINGET_ICONS, PUBLISHER_ICONS, UNIGET_ICONS, COMMUNITY_ICONS] {
             let mut names = HashSet::new();
             for line in manifest_entries(manifest) {
                 let (id, rest) = line.split_once('|').unwrap();
                 assert!(names.insert(id.to_ascii_lowercase()));
                 assert!(crate::packages::valid_id(id));
                 assert_ne!(slot_for(id), 0);
-                if manifest == PUBLISHER_ICONS {
+                if manifest == PUBLISHER_ICONS || manifest == COMMUNITY_ICONS {
                     assert!(remote_asset(rest).is_some());
                 }
                 if manifest == UNIGET_ICONS {

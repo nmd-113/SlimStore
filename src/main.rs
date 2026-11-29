@@ -14,7 +14,6 @@ mod platform;
 mod portable_lock;
 mod scoop;
 mod scoop_catalog;
-mod screenshots;
 mod smoke;
 mod storage;
 mod winget;

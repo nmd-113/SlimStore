@@ -57,10 +57,26 @@ pub fn official(bucket: &str) -> Option<&'static str> {
 }
 
 pub fn manifest_path(bucket: &str, name: &str) -> Option<String> {
+    manifest_path_at(bucket, name, "master")
+}
+
+pub fn manifest_path_at(bucket: &str, name: &str, reference: &str) -> Option<String> {
     valid_name(name).then_some(())?;
+    if reference != "master"
+        && !(reference.len() == 40 && reference.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return None;
+    }
     Some(format!(
-        "/ScoopInstaller/{}/master/bucket/{name}.json",
+        "/ScoopInstaller/{}/{reference}/bucket/{name}.json",
         official(bucket)?
+    ))
+}
+
+pub fn raw_manifest_url(bucket: &str, name: &str) -> Option<String> {
+    Some(format!(
+        "https://raw.githubusercontent.com{}",
+        manifest_path(bucket, name)?
     ))
 }
 

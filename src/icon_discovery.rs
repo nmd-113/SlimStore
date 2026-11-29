@@ -1,7 +1,7 @@
 use crate::{http, icon_cache::PublicMetadata, packages::Package, scoop_catalog};
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -34,22 +34,6 @@ impl Request {
         } else {
             None
         }
-    }
-
-    pub fn for_screenshots(package: &Package) -> Option<Self> {
-        if let Some(row) = &package.scoop_catalog {
-            scoop_catalog::manifest_path(&row.bucket, &row.name)?;
-        } else if package.source == crate::scoop::SOURCE {
-            let (bucket, id) = crate::scoop::mapping(&package.id)?.catalog_key();
-            return Some(Self {
-                id: id.into(),
-                version: package.version.clone(),
-                bucket: Some(bucket.into()),
-            });
-        } else if !package.manageable() {
-            return None;
-        }
-        Self::from_package(package)
     }
 
     fn short_name(&self) -> &str {
@@ -112,6 +96,8 @@ struct Locale {
 
 #[derive(Deserialize)]
 struct WingetIcon {
+    #[serde(rename = "IconUrl")]
+    url: Option<String>,
     #[serde(rename = "IconSha256")]
     sha256: Option<String>,
 }
@@ -385,7 +371,7 @@ impl<'a> Project<'a> {
     }
 
     fn candidate(&self, url: &str) -> Option<String> {
-        self.asset_path(url, &["png", "ico"])
+        self.asset_path(url, &["png", "ico", "jpg", "jpeg"])
     }
 
     fn asset_path(&self, url: &str, extensions: &[&str]) -> Option<String> {
@@ -445,13 +431,14 @@ impl<'a> Project<'a> {
             [
                 format!("{prefix}/icon.png"),
                 format!("{prefix}/icon.ico"),
-                format!("{prefix}/fastlane/metadata/android/en-US/images/icon.png"),
-                format!("{prefix}/docs/images/icon.png"),
+                format!("{prefix}/public/icon.png"),
+                format!("{prefix}/assets/icon.png"),
                 format!("{prefix}/assets/{name}.png"),
+                format!("{prefix}/docs/images/icon.png"),
+                format!("{prefix}/res/icon.png"),
                 format!("{prefix}/snap/gui/{lowercase}.png"),
                 format!("{prefix}/data/pixmaps/hicolor/256x256/apps/{lowercase}-icon.png"),
-                format!("{prefix}/assets/icon.png"),
-                format!("{prefix}/res/icon.png"),
+                format!("{prefix}/fastlane/metadata/android/en-US/images/icon.png"),
             ]
             .into()
         } else {
@@ -475,41 +462,45 @@ struct Database {
 #[derive(Deserialize)]
 struct DatabaseEntry {
     icon: String,
-    #[serde(default)]
-    images: Vec<String>,
 }
 
 #[derive(Default)]
 struct DatabaseCache {
     tried: Option<Instant>,
     data: Option<Arc<Database>>,
+    loading: bool,
 }
 
-fn uniget_database(
-    session: &http::Session,
-    active: impl Fn() -> bool,
-    wait: bool,
-) -> Option<Arc<Database>> {
+fn uniget_database(session: &http::Session, active: impl Fn() -> bool) -> Option<Arc<Database>> {
     static CACHE: OnceLock<Mutex<DatabaseCache>> = OnceLock::new();
     let mutex = CACHE.get_or_init(Default::default);
-    let mut cache = if wait {
-        mutex.lock().ok()?
-    } else {
-        mutex.try_lock().ok()?
-    };
-    if cache.data.is_none()
-        && cache
-            .tried
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(120))
-        && active()
     {
-        cache.data = session
-            .get(GITHUB_RAW, UNIGET_DATABASE, 2 * 1024 * 1024, &active)
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .map(Arc::new);
-        if active() {
-            cache.tried = Some(Instant::now());
+        let mut cache = mutex.lock().ok()?;
+        if cache.data.is_some() {
+            return cache.data.clone();
         }
+        if cache.loading
+            || cache
+                .tried
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(120))
+            || !active()
+        {
+            return None;
+        }
+        cache.loading = true;
+    }
+
+    // Keep network I/O outside the shared lock. Other icon workers can try
+    // direct project assets while this shared database is being downloaded.
+    let data = session
+        .get(GITHUB_RAW, UNIGET_DATABASE, 2 * 1024 * 1024, &active)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .map(Arc::new);
+    let mut cache = mutex.lock().ok()?;
+    cache.loading = false;
+    if active() {
+        cache.tried = Some(Instant::now());
+        cache.data = data;
     }
     cache.data.clone()
 }
@@ -525,122 +516,57 @@ fn database_keys(request: &Request, project: &Project<'_>) -> [String; 5] {
     ]
 }
 
-const SCREENSHOT_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg"];
-const SCREENSHOT_CANDIDATES: usize = 4;
-
-pub struct GallerySources {
-    pub host: String,
-    pub paths: Vec<String>,
-    pub credit: String,
-}
-
-fn readme_images<'a>(
-    readme: &'a str,
-    project: &'a Project<'_>,
-    root: &'a str,
-) -> impl Iterator<Item = String> + 'a {
-    readme.split("![").skip(1).filter_map(move |image| {
-        let (label, link) = image.split_once("](")?;
-        let url = link.split_once(')')?.0.trim();
-        if !label.to_ascii_lowercase().contains("screenshot")
-            && !url.to_ascii_lowercase().contains("screenshot")
-        {
-            return None;
-        }
-        let absolute;
-        let url = if url.starts_with("https://") {
-            url
-        } else {
-            // Resolve only simple paths from the repository's root README.
-            let relative = url.strip_prefix("./").unwrap_or(url);
-            if relative.starts_with("//") {
-                return None;
-            }
-            absolute = format!(
-                "https://{}{root}/{}",
-                project.host,
-                relative.trim_start_matches('/')
-            );
-            &absolute
-        };
-        project.asset_path(url, SCREENSHOT_EXTENSIONS)
-    })
-}
-
-pub fn screenshot_sources(
-    session: &http::Session,
-    request: &Request,
-    active: impl Fn() -> bool + Copy,
-) -> Option<GallerySources> {
-    let metadata = PackageArtwork::fetch(session, request, active)?;
-    let project = metadata.project(request.short_name())?;
-    let keys = database_keys(request, &project);
-    let mut seen = HashSet::new();
+fn readme_icon_paths(readme: &str, project: &Project<'_>, root: &str) -> Vec<String> {
+    let markdown = readme.split("![").skip(1).filter_map(|part| {
+        let (label, rest) = part.split_once("](")?;
+        let (url, _) = rest.split_once(')')?;
+        Some((label, url.trim()))
+    });
+    let html = readme.split("<img ").skip(1).filter_map(|part| {
+        let (tag, _) = part.split_once('>')?;
+        let src = tag
+            .split_ascii_whitespace()
+            .find_map(|attr| attr.strip_prefix("src=\"")?.strip_suffix('"'))?;
+        Some(("", src))
+    });
     let mut paths = Vec::new();
-    if let Some(db) = uniget_database(session, active, true) {
-        let images = keys
+    for (label, url) in markdown.chain(html) {
+        let file = url.rsplit('/').next().unwrap_or(url).to_ascii_lowercase();
+        let label = label.to_ascii_lowercase();
+        if !["logo", "icon"]
             .iter()
-            .filter_map(|key| db.icons_and_screenshots.get(key))
-            .flat_map(|entry| &entry.images);
-        for url in images {
-            if let Some(path) = project.asset_path(url, SCREENSHOT_EXTENSIONS)
-                && !path.rsplit('/').next().is_some_and(|file| {
-                    let file = file.to_ascii_lowercase();
-                    ["banner", "logo", "badge", "avatar"]
-                        .iter()
-                        .any(|label| file.contains(label))
-                })
-                && seen.insert(path.clone())
-            {
-                paths.push(path);
-                if paths.len() == SCREENSHOT_CANDIDATES {
-                    break;
-                }
-            }
-        }
-        // Prefer paths that explicitly identify a screenshot over promotional images.
-        paths.sort_by_key(|path| !path.to_ascii_lowercase().contains("screenshot"));
-    }
-    if paths.len() < 2
-        && let Some(root) = project.repository_root()
-    {
-        if let Some(bytes) = session.get(
-            project.host,
-            &format!("{root}/README.md"),
-            128 * 1024,
-            active,
-        ) && let Ok(readme) = std::str::from_utf8(&bytes)
+            .any(|word| file.contains(word) || label.contains(word))
+            || [
+                "badge",
+                "sponsor",
+                "partner",
+                "banner",
+                "social",
+                "screenshot",
+            ]
+            .iter()
+            .any(|word| file.contains(word) || label.contains(word))
         {
-            paths.extend(
-                readme_images(readme, &project, &root)
-                    .filter(|path| seen.insert(path.clone()))
-                    .take(SCREENSHOT_CANDIDATES - paths.len()),
-            );
+            continue;
         }
-        for file in [
-            "screenshot.png",
-            "docs/screenshot.png",
-            "assets/screenshot.png",
-        ] {
-            if paths.len() == SCREENSHOT_CANDIDATES {
+        let candidate = if url.starts_with("https://") {
+            project.candidate(url)
+        } else if !url.starts_with('/') && !url.contains(':') {
+            let relative = url.strip_prefix("./").unwrap_or(url);
+            project.candidate(&format!("https://{}{root}/{relative}", project.host))
+        } else {
+            None
+        };
+        if let Some(path) = candidate
+            && !paths.contains(&path)
+        {
+            paths.push(path);
+            if paths.len() == 3 {
                 break;
             }
-            let path = format!("{root}/{file}");
-            if seen.insert(path.clone()) {
-                paths.push(path);
-            }
         }
     }
-    let source = if project.git {
-        &project.namespace
-    } else {
-        project.host
-    };
-    Some(GallerySources {
-        host: project.host.to_owned(),
-        paths,
-        credit: format!("Project artwork · {source}"),
-    })
+    paths
 }
 
 pub fn load(
@@ -652,44 +578,97 @@ pub fn load(
     decode: impl Fn(&[u8]) -> Option<image::RgbaImage>,
 ) -> Option<image::RgbaImage> {
     let short = request.short_name();
+    let project = metadata.project(short);
     if let ArtworkMetadata::WinGet(locale) = &metadata.0
-        && let Some(image) = locale
-            .icons
-            .iter()
-            .take(3)
-            .filter_map(|icon| {
-                let digest = icon.sha256.as_deref()?.to_ascii_lowercase();
-                (digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()))
-                    .then_some(digest)
-            })
-            .find_map(|digest| {
-                let bytes = session.get(
+        && let Some(image) = locale.icons.iter().take(3).find_map(|icon| {
+            let digest = icon.sha256.as_deref().map(str::to_ascii_lowercase);
+            let verified = |bytes: &[u8]| {
+                digest
+                    .as_deref()
+                    .is_none_or(|hash| http::sha256_matches(bytes, hash))
+            };
+            if let Some(url) = icon.url.as_deref()
+                && let Some((host, path)) = https_parts(url)
+                && host == "cdn.winget.microsoft.com"
+                && path.starts_with("icons/")
+                && digest.is_some()
+                && let Some(bytes) = session.get(host, &format!("/{path}"), limit, active)
+                && verified(&bytes)
+            {
+                return decode(&bytes);
+            }
+            if let Some(hash) = digest.as_deref()
+                && hash.len() == 64
+                && hash.bytes().all(|c| c.is_ascii_hexdigit())
+                && let Some(bytes) = session.get(
                     "cdn.winget.microsoft.com",
-                    &format!("/icons/{digest}.ico"),
+                    &format!("/icons/{hash}.ico"),
                     limit,
                     active,
-                )?;
-                http::sha256_matches(&bytes, &digest)
-                    .then(|| decode(&bytes))
-                    .flatten()
-            })
+                )
+                && verified(&bytes)
+                && let Some(image) = decode(&bytes)
+            {
+                return Some(image);
+            }
+            let project = project.as_ref()?;
+            let path = project.candidate(icon.url.as_deref()?)?;
+            let bytes = session.get(project.host, &path, limit, active)?;
+            verified(&bytes).then(|| decode(&bytes)).flatten()
+        })
     {
         return Some(image);
     }
-    let project = metadata.project(short)?;
-    let suggested = uniget_database(session, active, false).and_then(|db| {
-        database_keys(request, &project)
-            .iter()
-            .find_map(|key| project.candidate(&db.icons_and_screenshots.get(key)?.icon))
-    });
-    suggested
-        .into_iter()
-        .chain(project.conventional(short))
-        .take_while(|_| active())
-        .find_map(|path| {
-            let bytes = session.get(project.host, &path, limit, active)?;
-            decode(&bytes)
+    let project = project?;
+    let mut attempted = std::collections::HashSet::new();
+    let mut fetch = |path: &str| {
+        if !attempted.insert(path.to_owned()) {
+            return None;
+        }
+        decode(&session.get(project.host, path, limit, active)?)
+    };
+    let suggested = || {
+        uniget_database(session, active).and_then(|db| {
+            database_keys(request, &project)
+                .iter()
+                .find_map(|key| project.candidate(&db.icons_and_screenshots.get(key)?.icon))
         })
+    };
+    let conventional = project.conventional(short);
+    if let Some(image) = suggested()
+        .iter()
+        .chain(conventional.iter().take(2))
+        .take_while(|_| active())
+        .find_map(|path| fetch(path))
+    {
+        return Some(image);
+    }
+    if let Some(root) = project.repository_root()
+        && let Some(bytes) = session.get(
+            project.host,
+            &format!("{root}/README.md"),
+            128 * 1024,
+            active,
+        )
+        && let Ok(readme) = std::str::from_utf8(&bytes)
+        && let Some(image) = readme_icon_paths(readme, &project, &root)
+            .iter()
+            .take_while(|_| active())
+            .find_map(|path| fetch(path))
+    {
+        return Some(image);
+    }
+    if let Some(image) = conventional
+        .iter()
+        .skip(2)
+        .take_while(|_| active())
+        .find_map(|path| fetch(path))
+    {
+        return Some(image);
+    }
+    suggested()
+        .filter(|_| active())
+        .and_then(|path| fetch(&path))
 }
 
 #[cfg(test)]
@@ -763,21 +742,23 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_links_stay_inside_the_project_repository() {
+    fn readme_icons_are_limited_to_logo_assets_in_the_exact_project() {
         let project = Project::repository("https://github.com/owner/project").unwrap();
         let root = project.repository_root().unwrap();
-        let readme = "![Screenshot](./docs/screenshot.png)\n\
-                      ![Screenshot](https://github.com/Owner/Project/blob/main/screens/other.jpg)\n\
-                      ![Screenshot](../outside.png)\n\
-                      ![Screenshot](https://raw.githubusercontent.com/owner/other/main/screenshot.png)\n\
-                      ![Screenshot](//example.com/screenshot.png)\n\
-                      ![Screenshot](./docs/screenshot.svg)";
+        let readme = r#"
+![Project logo](./docs/app.png)
+<img src="https://github.com/Owner/Project/blob/main/assets/icon.png" width="64">
+![Logo](https://raw.githubusercontent.com/owner/other/main/logo.png)
+![Logo](/owner/other/main/logo.png)
+![Icon banner](./banner.png)
+![Logo](../logo.png)
+"#;
         assert_eq!(
-            readme_images(readme, &project, &root).collect::<Vec<_>>(),
+            readme_icon_paths(readme, &project, &root),
             [
-                "/owner/project/HEAD/docs/screenshot.png",
-                "/Owner/Project/main/screens/other.jpg"
-            ]
+                "/owner/project/HEAD/docs/app.png",
+                "/Owner/Project/main/assets/icon.png",
+            ],
         );
     }
 

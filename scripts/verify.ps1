@@ -119,10 +119,10 @@ public class SlimStoreResourceCheck {
     Smoke $destination 'dpi' 'dpi-200' '2'
     if ($Live) {
         Smoke $destination 'live' 'live-winget'
+        Smoke $destination 'batch-review' 'live-batch-review'
         Smoke $destination 'search-icons' 'live-search-icons'
         Smoke $destination 'game-artwork' 'live-game-artwork'
         Smoke $destination 'search-overview' 'live-search-overview'
-        Smoke $destination 'search-screenshots' 'live-search-screenshots'
         Smoke $destination 'scoop-search' 'scoop-fallback'
         $env:SLIMSTORE_TEST_MISSING_WINGET = '1'
         Smoke $destination 'scoop-no-winget' 'scoop-without-winget'

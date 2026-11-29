@@ -2,6 +2,7 @@
 import ctypes as c
 from ctypes import wintypes as w
 import base64
+import os
 import pathlib
 import subprocess
 import sys
@@ -88,6 +89,112 @@ def capture(pid, out, name):
     subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
                     "-File", "scripts/capture.ps1", "-ProcessId", str(pid),
                     "-Destination", str(out / (name + ".png")), "-ClientOnly"], check=True)
+
+def exercise_browse_resize(exe, out):
+    """Check the visible client during native resize, with the mouse still down."""
+    report = out / "browse-preview.txt"
+    report.write_text("")
+    env = {**os.environ, "SLIMSTORE_GUI_SMOKE": "preview-compression",
+           "SLIMSTORE_SMOKE_REPORT": str(report), "SLINT_SCALE_FACTOR": "1"}
+    app = subprocess.Popen([str(exe)], env=env)
+    get_dc = user.GetDC
+    get_dc.argtypes = [w.HWND]
+    get_dc.restype = w.HDC
+    release_dc = user.ReleaseDC
+    release_dc.argtypes = [w.HWND, w.HDC]
+    get_pixel = c.windll.gdi32.GetPixel
+    get_pixel.argtypes = [w.HDC, c.c_int, c.c_int]
+    get_pixel.restype = w.DWORD
+    try:
+        hwnd = wait_until(lambda: window(app.pid), "No SlimStore window visible")
+        wait_until(lambda: "PREVIEW READY" in report.read_text(), "No Compression preview")
+        focus(hwnd)
+        left, top, right, bottom = work_area(hwnd)
+        assert right-left >= 1470 and bottom-top >= 1090, "Resize test requires a 1470x1090 work area"
+
+        def minimum():
+            assert user.MoveWindow(hwnd, left+90, top+70, 820, 600, True)
+            time.sleep(.45)
+
+        def point(x, y):
+            l, t, r, b = rect(hwnd, True)
+            return (l+x if x >= 0 else r+x, t+y if y >= 0 else b+y)
+
+        def pixels(*positions):
+            dc = get_dc(None)
+            assert dc
+            try:
+                return tuple(get_pixel(dc, *point(*position)) for position in positions)
+            finally:
+                release_dc(None, dc)
+
+        def first_icon():
+            return pixels((237, 274), (244, 282), (251, 291), (239, 303))
+
+        def scroll(distance):
+            focus(hwnd)
+            mouse(*point(430, 445))
+            user.mouse_event(0x800, 0, 0, c.c_uint32(distance).value, 0)
+            time.sleep(.55)
+
+        def resize_held(origin, dx, dy, check):
+            focus(hwnd)
+            packed = (origin[1] << 16) | (origin[0] & 0xffff)
+            assert user.SendMessageW(hwnd, 0x84, 0, packed) == (11 if dx else 15)
+            end = origin[0]+dx, origin[1]+dy
+            mouse(*origin, 1)
+            try:
+                time.sleep(.2)
+                for step in range(1, 13):
+                    mouse(origin[0]+dx*step//12, origin[1]+dy*step//12)
+                time.sleep(.75)
+                assert user.GetAsyncKeyState(1) & 0x8000, "Mouse released during the drag"
+                l, t, r, b = rect(hwnd, True)
+                assert (r-l, b-t) == (820+dx, 600+dy), (r-l, b-t)
+                check()
+            finally:
+                mouse(*end, 2)
+            time.sleep(.5)
+
+        minimum()
+        grid_icon = first_icon()
+        panel = pixels((210, 350))
+        scroll(-1200)
+        assert first_icon() != grid_icon, "The Compression grid did not scroll"
+
+        def check_wide():
+            assert pixels((1312, 295)) == panel, "The third column is empty during resize"
+            capture(app.pid, out, "browse-wide-held")
+
+        resize_held(point(-2, 350), 560, 0, check_wide)
+        print("PASS the third grid column fills while the resize button is held", flush=True)
+
+        for mode in ("Grid", "List"):
+            minimum()
+            if mode == "List":
+                focus(hwnd)
+                click(point(769, 168))
+            scroll(1200)
+            leading_icon = first_icon()
+            scroll(-1200)
+            assert first_icon() != leading_icon, f"The Compression {mode} did not scroll"
+
+            def check_tall():
+                assert first_icon() == leading_icon, f"{mode} did not restore the first row"
+                capture(app.pid, out, f"browse-{mode.lower()}-tall-held")
+
+            resize_held(point(480, -2), 0, 420, check_tall)
+            assert first_icon() == leading_icon, f"{mode} lost the first row after release"
+            print(f"PASS {mode} restores the first row when its content fits during resize", flush=True)
+    finally:
+        if app.poll() is None:
+            if hwnd := window(app.pid):
+                user.PostMessageW(hwnd, 0x10, 0, 0)
+            try:
+                app.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                app.terminate()
+                app.wait(timeout=5)
 
 def taskbar_button():
     command = """
@@ -210,7 +317,7 @@ def exercise(exe, out, baseline=False):
             drag(origin, (origin[0] + 30, origin[1] + 20))
             after = rect(hwnd, True)
             assert after == (before[0]+30, before[1]+20, before[2]+30, before[3]+20), (before, after)
-        for y in (94, 419):
+        for y in (94, 372):
             nav = point(110, y)
             packed = (nav[1] << 16) | (nav[0] & 0xffff)
             assert user.SendMessageW(hwnd, 0x84, 0, packed) == 1
@@ -303,4 +410,8 @@ def exercise(exe, out, baseline=False):
 if __name__ == "__main__":
     output = pathlib.Path(sys.argv[2]).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    exercise(pathlib.Path(sys.argv[1]).resolve(), output, "--baseline" in sys.argv)
+    exe = pathlib.Path(sys.argv[1]).resolve()
+    if "--browse-resize" in sys.argv:
+        exercise_browse_resize(exe, output)
+    else:
+        exercise(exe, output, "--baseline" in sys.argv)

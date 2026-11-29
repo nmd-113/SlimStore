@@ -38,6 +38,7 @@ pub enum Request {
     Version,
     Sources,
     Search(String),
+    Browse,
     Tag(String),
     Details(String),
     CatalogExact(String),
@@ -89,6 +90,7 @@ pub fn arguments(request: &Request, accept_source: bool) -> Result<Vec<String>, 
                 "250".into(),
             ]
         }
+        Request::Browse => vec!["search".into(), "--count".into(), "250".into()],
         Request::Tag(tag) => vec![
             "search".into(),
             "--tag".into(),
@@ -205,6 +207,8 @@ pub struct Winget {
     pub executable: Option<PathBuf>,
 }
 
+pub(crate) struct VerifiedSource<'a>(&'a Winget);
+
 #[derive(Debug)]
 pub struct Output {
     pub code: u32,
@@ -271,14 +275,22 @@ impl Winget {
         progress: impl FnMut(String),
     ) -> Result<Output, AppError> {
         if !matches!(request, Request::Version | Request::Sources) {
-            let sources = self
-                .execute(&Request::Sources, false, &obsolete, |_| {})?
-                .checked()?;
-            if !verified_source(&configured_sources(&sources.text)) {
-                return Err(AppError("The default Microsoft WinGet community source could not be verified. Review the configured sources in Settings.".into()));
-            }
+            self.verify_source(&obsolete)?;
         }
         self.execute(request, accept_source, obsolete, progress)
+    }
+
+    pub(crate) fn verify_source(
+        &self,
+        obsolete: impl Fn() -> bool,
+    ) -> Result<VerifiedSource<'_>, AppError> {
+        let sources = self
+            .execute(&Request::Sources, false, obsolete, |_| {})?
+            .checked()?;
+        if !verified_source(&configured_sources(&sources.text)) {
+            return Err(AppError("The default Microsoft WinGet community source could not be verified. Review the configured sources in Settings.".into()));
+        }
+        Ok(VerifiedSource(self))
     }
 
     fn execute(
@@ -288,7 +300,9 @@ impl Winget {
         obsolete: impl Fn() -> bool,
         progress: impl FnMut(String),
     ) -> Result<Output, AppError> {
-        let executable = self.executable.as_ref().ok_or_else(|| AppError("WinGet is unavailable. Install or repair Microsoft App Installer using the official instructions in Settings. SlimStore does not install WinGet automatically.".into()))?;
+        let executable = self.executable.as_ref().ok_or_else(|| {
+            AppError("WinGet is unavailable. Use Repair WinGet in Settings.".into())
+        })?;
         let args = arguments(request, accept_source)?;
         let change = matches!(request, Request::Change { .. });
         let mut command = Command::new(executable);
@@ -308,6 +322,30 @@ impl Winget {
     }
 
     pub fn review_package(
+        &self,
+        verb: &str,
+        package: &Package,
+        consent: bool,
+        obsolete: impl Fn() -> bool + Copy,
+    ) -> Result<Package, AppError> {
+        self.verify_source(obsolete)?
+            .review_package(verb, package, consent, obsolete)
+    }
+
+    pub fn exact_package(
+        &self,
+        request: &Request,
+        package: &Package,
+        installed: bool,
+        consent: bool,
+        obsolete: impl Fn() -> bool,
+    ) -> Result<Option<Package>, AppError> {
+        parse_exact(&self.read(request, consent, obsolete)?, package, installed)
+    }
+}
+
+impl VerifiedSource<'_> {
+    pub(crate) fn review_package(
         &self,
         verb: &str,
         package: &Package,
@@ -349,7 +387,7 @@ impl Winget {
     }
 
     /// A clean exact catalog miss is distinct from an unsuccessful WinGet check.
-    pub fn review_install(
+    pub(crate) fn review_install(
         &self,
         package: &Package,
         consent: bool,
@@ -386,7 +424,7 @@ impl Winget {
         Ok(Some(reviewed))
     }
 
-    pub fn exact_package(
+    fn exact_package(
         &self,
         request: &Request,
         package: &Package,
@@ -394,22 +432,29 @@ impl Winget {
         consent: bool,
         obsolete: impl Fn() -> bool,
     ) -> Result<Option<Package>, AppError> {
-        // Keep WinGet's structured "no matching packages" exit code intact so
-        // an exact catalog miss can be reviewed by the Scoop fallback.
-        let output = self.run(request, consent, obsolete, |_| {})?;
-        let table = parse_table(&output, installed)?;
-        if table.ambiguous || table.skipped != 0 {
-            return Err(AppError(
-                "WinGet returned incomplete or ambiguous inventory. Refresh and try again.".into(),
-            ));
-        }
-        match table.packages.as_slice() {
-            [] => Ok(None),
-            [found] if found.key() == package.key() => Ok(Some(found.clone())),
-            _ => Err(AppError(
-                "WinGet could not verify a single exact package. Refresh and try again.".into(),
-            )),
-        }
+        let output = self.0.execute(request, consent, obsolete, |_| {})?;
+        parse_exact(&output, package, installed)
+    }
+}
+
+fn parse_exact(
+    output: &Output,
+    package: &Package,
+    installed: bool,
+) -> Result<Option<Package>, AppError> {
+    // Keep the structured "no packages" exit code for the Scoop fallback.
+    let table = parse_table(output, installed)?;
+    if table.ambiguous || table.skipped != 0 {
+        return Err(AppError(
+            "WinGet returned incomplete or ambiguous package data. Refresh and try again.".into(),
+        ));
+    }
+    match table.packages.as_slice() {
+        [] => Ok(None),
+        [found] if found.key() == package.key() => Ok(Some(found.clone())),
+        _ => Err(AppError(
+            "WinGet could not verify a single exact package. Refresh and try again.".into(),
+        )),
     }
 }
 
@@ -1148,7 +1193,7 @@ mod tests {
             w.read(&Request::Version, false, || false)
                 .unwrap_err()
                 .0
-                .contains("official instructions")
+                .contains("Repair WinGet in Settings")
         );
     }
     #[test]
